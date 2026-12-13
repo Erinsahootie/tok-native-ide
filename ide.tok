@@ -42,6 +42,7 @@ extern fn XDrawRectangle(dpy:i64, win:i64, gc:i64, x:i32, y:i32,
 extern fn XDrawString(dpy:i64, win:i64, gc:i64, x:i32, y:i32,
   s:[]u8) -> i32 !io
 extern fn XNextEvent(dpy:i64, ev:[]u8) -> i32 !io
+extern fn XPending(dpy:i64) -> i32 !io
 extern fn XLookupString(ev:i64, buf:[]u8, keysym:i64,
   compose:i64) -> i32 !io
 extern fn XFlush(dpy:i64) -> i32 !io
@@ -115,6 +116,12 @@ ev := alloc(u8, 256)
 key_buf := alloc(u8, 64)
 keysym_buf := alloc(u8, 8)
 atom_buf := alloc(u8, 8)
+// Scratch for draw/status: allocated once. draw() runs per
+// event and must never alloc -- the bump arena cannot
+// reclaim it, so per-frame allocs leak to arena-exhausted.
+int_tmp := alloc(u8, 24)
+num_buf := alloc(u8, 24)
+pos_buf := alloc(u8, 64)
 
 target_riscv := false
 opt := true
@@ -139,7 +146,7 @@ fn append_int(dst:[]u8, at:i64, v:i64) -> i64 {
   if v == 0 { ret append_to(dst, at, "0") }
   neg := v < 0
   n := v
-  tmp := alloc(u8, 24)
+  tmp := int_tmp
   k := 0
   for n != 0 {
     d := n % 10
@@ -506,9 +513,8 @@ fn draw_buf(x:i64, y:i64, s:[]u8, color:i64) !io {
   draw_str(x, y, s, color)
 }
 fn draw_int(x:i64, y:i64, v:i64, color:i64) !io {
-  tmp := alloc(u8, 24)
-  n := append_int(tmp, 0, v)
-  draw_buf(x, y, sub(tmp, 0, n), color)
+  n := append_int(num_buf, 0, v)
+  draw_buf(x, y, sub(num_buf, 0, n), color)
 }
 // Draw one editor line with highlighting; returns nothing.
 fn draw_code_line(x:i64, y:i64, start:i64, end:i64) !io {
@@ -667,7 +673,7 @@ fn draw() !io {
     if dirty {
       draw_str(12 + path_len * char_w, sy + 16, " *", C_ACCENT)
     }
-    pos := alloc(u8, 64)
+    pos := pos_buf
     pn := append_to(pos, 0, "line ")
     pn = append_int(pos, pn, line_of(cursor) + 1)
     pn = append_to(pos, pn, " col ")
@@ -693,16 +699,21 @@ fn probe_base() !io {
   // inside tok-lang/. An explicit directory argument wins
   // (handled in main before this is called).
   if base_len > 0 { ret }
+  mark := arena_mark()
   probe := readfile("../tok-lang/tokc.py")
   if len(probe) > 0 {
     base_len = copy_to(base_buf, "../tok-lang/")
+    arena_reset(mark)
     ret
   }
+  arena_reset(mark)
   probe = readfile("tokc.py")
   if len(probe) > 0 {
     base_len = 0
+    arena_reset(mark)
     ret
   }
+  arena_reset(mark)
   base_len = copy_to(base_buf, "../tok-lang/")
   set_status("tokc.py not found near here - pass tok-lang dir as arg")
 }
@@ -739,8 +750,10 @@ fn do_run() !io {
   writefile("/tmp/tok-ide-run.tok", sub(text, 0, text_len))
   n := build_cmd(true)
   system(sub(cmd_buf, 0, n))
+  mark := arena_mark()
   got := readfile("/tmp/tok-ide-out.txt")
   out_len = copy_to(out_buf, got)
+  arena_reset(mark)
   out_scroll = 0
   set_status("ran (x86-64 native)")
 }
@@ -748,21 +761,27 @@ fn do_asm() !io {
   writefile("/tmp/tok-ide-run.tok", sub(text, 0, text_len))
   n := build_cmd(false)
   system(sub(cmd_buf, 0, n))
+  mark := arena_mark()
   got := readfile("/tmp/tok-ide.s")
   if len(got) == 0 {
+    arena_reset(mark)
     got = readfile("/tmp/tok-ide-asm-out.txt")
   }
   asm_len = copy_to(asm_buf, got)
+  arena_reset(mark)
   asm_scroll = 0
   set_status("assembly generated")
 }
 fn do_open() !io {
+  mark := arena_mark()
   got := readfile(sub(prompt_buf, 0, prompt_len))
   if len(got) == 0 {
+    arena_reset(mark)
     set_status("open failed (missing or empty file)")
     ret
   }
   text_len = copy_to(text, got)
+  arena_reset(mark)
   cursor = 0
   scroll_line = 0
   dirty = false
@@ -905,6 +924,7 @@ fn save_screenshot(path:[]u8) -> bool !io {
   img := XGetImage(dpy, win, 0, 0, i32(win_w), i32(win_h),
                    0 - 1, 2)
   if img == 0 { ret false }
+  mark := arena_mark()
   hdr := alloc(u8, 128)
   memcpy(addr(hdr), img, 128)
   data := get_i64(hdr, 16)
@@ -912,6 +932,7 @@ fn save_screenshot(path:[]u8) -> bool !io {
   bpp := get_i32(hdr, 48)
   if data == 0 || bpp != 32 {
     XDestroyImage(img)
+    arena_reset(mark)
     ret false
   }
   pixels := alloc(u8, bpl * win_h)
@@ -932,7 +953,9 @@ fn save_screenshot(path:[]u8) -> bool !io {
       n += 3
     }
   }
-  ret writefile(path, sub(ppm, 0, n))
+  ok := writefile(path, sub(ppm, 0, n))
+  arena_reset(mark)
+  ret ok
 }
 
 // ---------------------------------------------------------- selftest
@@ -1005,6 +1028,24 @@ fn selftest() -> i64 !io {
   target_riscv = false
   check("fib-tokens-positive",
         count_tokens(text, text_len) > 30)
+  // Regression (arena-exhausted on Joel's box): the redraw
+  // path used to alloc per frame into the bump arena. The
+  // helpers it uses must not move the arena mark, and
+  // mark/reset must reclaim readfile-sized allocations
+  // indefinitely.
+  mark := arena_mark()
+  for i in 0..2000 {
+    n = append_int(num_buf, 0, i)
+    pn := append_to(pos_buf, 0, "line ")
+    pn = append_int(pos_buf, pn, i)
+  }
+  check("redraw-helpers-no-alloc", arena_mark() == mark)
+  for i in 0..50000 {
+    xs := alloc(u8, 4096)
+    xs[0] = 65
+    arena_reset(mark)
+  }
+  check("arena-reset-reclaims", arena_mark() == mark)
   if fails == 0 {
     print("selftest: all passed\n")
     ret 0
@@ -1104,7 +1145,12 @@ fn main() -> i64 !io {
     } else if etype == 33 {
       if get_i64(ev, 56) == wm_delete { running = false }
     }
-    if running { draw() }
+    // Coalesce: drain queued events before redrawing, and
+    // ignore non-final Expose events (count > 0 means more
+    // are coming). An Expose storm must not spin draw().
+    if running && XPending(dpy) == 0 {
+      if etype != 12 || get_i32(ev, 56) == 0 { draw() }
+    }
   }
   XCloseDisplay(dpy)
   ret 0

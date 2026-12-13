@@ -78,6 +78,13 @@ only for comments and line numbers). No menu bar, no hamburger.
 - Run always targets native x86-64 and uses fixed `/tmp` file
   names, so two IDE instances running programs at once would
   collide. Programs that read stdin will see EOF.
+- Memory: redraw allocates nothing (preallocated scratch
+  buffers) and file reads are arena mark/reset, so the IDE
+  survives indefinite use. (First version allocated per
+  redraw into Tok's bump arena and eventually trapped
+  `arena exhausted` on a real desktop; fixed, with a
+  selftest regression check. Redraws also coalesce queued
+  events, so an Expose storm cannot spin the loop.)
 - Highlighting is lexical (one scanner shared with the token
   counter), not a parse — same honesty level as most editors.
 
