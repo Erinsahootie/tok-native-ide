@@ -58,8 +58,14 @@ only for comments and line numbers). No menu bar, no hamburger.
   it still means risky/QEMU outside the IDE.)
 - Output pane, token counter in the top bar (same lexer rules
   as `tokc`: comments/whitespace free, strings one token).
-- Open/Save `.tok` files: buttons or Ctrl+O/Ctrl+S open a path
-  prompt in the status bar; Enter confirms, Esc cancels.
+- Open/Save `.tok` files: buttons or Ctrl+O/Ctrl+S open a
+  centred dialog; type a path (`~/...` means your home
+  folder, relative paths are from the folder the IDE was
+  started in), Enter or the dialog button confirms, Esc or
+  Cancel cancels, Ctrl+A clears. The dialog starts empty
+  for an example (so Save never silently writes `hello.tok`)
+  and prefilled only with a real opened/saved path. Success
+  and failure both name the full path in the status bar.
 - Keys: typing, arrows, Home/End, PgUp/PgDn, Tab = two spaces,
   Ctrl+R run, Ctrl+Q quit. Mouse: click examples, buttons and
   editor (places the cursor); wheel scrolls the pane under the
@@ -103,8 +109,8 @@ cd tok-native-ide   # sibling of tok-lang/
 Then verify: type in the editor (cursor, highlighting update);
 click each example; **Run** fib and primes (output + exit 0);
 toggle RISC-V and no-opt (assembly pane changes); resize the
-window (panes follow, no smearing); Ctrl+S save to a path,
-edit, Ctrl+O reopen it; close via the window's close button
+window (panes follow, no smearing); click Save (dialog appears centre-screen), save to
+`~/tok-test.tok`, edit, Ctrl+O reopen it; close via the window's close button
 (WM_DELETE_WINDOW) and via Ctrl+Q. If the window does not open,
 check `echo $DISPLAY` — XWayland must be providing it.
 

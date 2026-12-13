@@ -65,6 +65,7 @@ extern fn XGetImage(dpy:i64, win:i64, x:i32, y:i32, w:i32, h:i32,
 extern fn XDestroyImage(img:i64) -> i32 !io
 extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
 extern fn system(cmd:[]u8) -> i32 !io
+extern fn getenv(name:[]u8) -> i64 !io
 
 // ---------------------------------------------------------- state
 // Pluto palette (exact): base, hover/selected, accent, secondary,
@@ -83,7 +84,9 @@ pix := 0
 drawable := 0
 depth := 24
 char_w := 6
-line_h := 15
+font_ascent := 11
+font_descent := 3
+line_h := 19
 win_w := 1100
 win_h := 700
 wm_delete := 0
@@ -107,6 +110,10 @@ path_len := 0
 prompt_mode := 0          // 0 none, 1 open, 2 save
 prompt_buf := alloc(u8, 512)
 prompt_len := 0
+prompt_cursor := 0
+path_known := false       // path_buf is a real file, not an example
+exp_buf := alloc(u8, 512)
+exp_len := 0
 status_buf := alloc(u8, 256)
 status_len := 0
 base_buf := alloc(u8, 512)
@@ -241,6 +248,7 @@ fn load_example(i:i64) {
   cursor = 0
   scroll_line = 0
   dirty = false
+  path_known = false
   path_len = append_to(path_buf, 0, example_name(i))
   path_len = append_to(path_buf, path_len, ".tok")
   set_status("example loaded - Run it, or edit freely")
@@ -453,9 +461,25 @@ fn ensure_cursor_visible(visible:i64) {
 }
 
 // ---------------------------------------------------------- layout
-fn sidebar_w() -> i64 { ret 148 }
-fn top_h() -> i64 { ret 42 }
-fn status_h() -> i64 { ret 24 }
+fn sidebar_w() -> i64 {
+  w := 18 * char_w + 24
+  if w < 148 { ret 148 }
+  ret w
+}
+fn top_h() -> i64 { ret line_h + 24 }
+fn status_h() -> i64 { ret line_h + 10 }
+// Examples rail: heading baseline, then rows below it with a
+// clear gap. Row highlight must start below the heading's
+// descent -- the old hardcoded offsets overlapped the heading.
+fn rail_row_h() -> i64 { ret line_h + 12 }
+fn rail_heading_y() -> i64 { ret top_h() + line_h + 6 }
+fn rail_row_y(i:i64) -> i64 {
+  ret rail_heading_y() + font_descent + 10 +
+      (i + 1) * rail_row_h() - 8
+}
+fn rail_highlight_y(i:i64) -> i64 {
+  ret rail_row_y(i) - font_ascent - 5
+}
 fn editor_x() -> i64 { ret sidebar_w() }
 fn editor_y() -> i64 { ret top_h() }
 fn editor_w() -> i64 { ret win_w - sidebar_w() }
@@ -476,9 +500,12 @@ fn btn_x(i:i64) -> i64 {
   ret x
 }
 fn btn_w(i:i64) -> i64 {
-  if i == 2 { ret 96 }
-  if i == 3 { ret 80 }
-  ret 64
+  w := 64
+  if i == 2 { w = 96 }
+  if i == 3 { w = 80 }
+  need := len(btn_label(i)) * char_w + 24
+  if need > w { ret need }
+  ret w
 }
 fn btn_label(i:i64) -> []u8 {
   if i == 0 { ret "Run" }
@@ -576,36 +603,41 @@ fn draw() !io {
   fill(0, 0, win_w, win_h, C_BG)
   // top bar
   fill(0, 0, win_w, top_h(), C_BG)
-  draw_str(14, 27, "Tok IDE", C_WHITE)
-  draw_str(14 + 7 * char_w, 27, " in tok", C_SECOND)
+  title_y := 8 + (top_h() - 16 + font_ascent - font_descent) / 2
+  draw_str(14, title_y, "Tok IDE", C_WHITE)
+  draw_str(14 + 7 * char_w, title_y, " in tok", C_SECOND)
   for i in 0..6 {
     bx := btn_x(i)
     bw := btn_w(i)
     bg := C_HOVER
     if i == 0 { bg = C_ACCENT }
-    fill(bx, 8, bw, 26, bg)
+    fill(bx, 8, bw, top_h() - 16, bg)
     label := btn_label(i)
     lx := bx + (bw - len(label) * char_w) / 2
-    draw_str(lx, 25, label, C_WHITE)
+    draw_str(lx, title_y, label, C_WHITE)
   }
   tokens := count_tokens(text, text_len)
   tx := win_w - 190
-  draw_str(tx, 25, "tokens ", C_SECOND)
-  draw_int(tx + 7 * char_w, 25, tokens, C_WHITE)
+  if tx > btn_x(5) + btn_w(5) + 16 {
+    draw_str(tx, title_y, "tokens ", C_SECOND)
+    draw_int(tx + 7 * char_w, title_y, tokens, C_WHITE)
+  }
   // left rail: examples
   fill(0, top_h(), sidebar_w(), win_h - top_h(), C_BG)
-  draw_str(14, top_h() + 24, "Examples", C_SECOND)
+  draw_str(14, rail_heading_y(), "Examples", C_SECOND)
   for i in 0..6 {
-    ey := top_h() + 36 + i * 28
+    ey := rail_row_y(i)
     if i == cur_example && !dirty {
-      fill(8, ey - 16, sidebar_w() - 16, 24, C_HOVER)
-      fill(8, ey - 16, 3, 24, C_ACCENT)
+      fill(8, rail_highlight_y(i), sidebar_w() - 16,
+           rail_row_h() - 4, C_HOVER)
+      fill(8, rail_highlight_y(i), 3, rail_row_h() - 4, C_ACCENT)
     }
     draw_str(20, ey, example_name(i), C_WHITE)
   }
-  draw_str(14, top_h() + 36 + 6 * 28 + 18, "Ctrl+R run", C_MUTED)
-  draw_str(14, top_h() + 36 + 6 * 28 + 36, "Ctrl+S save", C_MUTED)
-  draw_str(14, top_h() + 36 + 6 * 28 + 54, "Ctrl+O open", C_MUTED)
+  keys_y := rail_row_y(5) + rail_row_h() + line_h
+  draw_str(14, keys_y, "Ctrl+R run", C_MUTED)
+  draw_str(14, keys_y + line_h, "Ctrl+S save", C_MUTED)
+  draw_str(14, keys_y + 2 * line_h, "Ctrl+O open", C_MUTED)
   // editor pane
   ex := editor_x()
   ey := editor_y()
@@ -620,7 +652,7 @@ fn draw() !io {
     start := i
     for i < text_len && text[i] != 10 { i += 1 }
     if line >= scroll_line {
-      ly := ey + 20 + drawn * line_h
+      ly := ey + 8 + font_ascent + drawn * line_h
       draw_int(ex + 8, ly, line + 1, C_MUTED)
       draw_code_line(ex + 44, ly, start, i)
       drawn += 1
@@ -632,8 +664,8 @@ fn draw() !io {
   cline := line_of(cursor) - scroll_line
   if cline >= 0 && cline < visible {
     cx := ex + 44 + col_of(cursor) * char_w
-    cy := ey + 20 + cline * line_h
-    fill(cx, cy - 11, 2, 14, C_ACCENT)
+    cy := ey + 8 + font_ascent + cline * line_h
+    fill(cx, cy - font_ascent, 2, line_h - 4, C_ACCENT)
   }
   // bottom panes: output | assembly
   by := bottom_y()
@@ -657,34 +689,89 @@ fn draw() !io {
   pane_h = bh - 1
   pane_scroll = asm_scroll
   draw_plain_pane(asm_title, sub(asm_buf, 0, asm_len), true)
-  // status bar / prompt
+  // status bar (the Open/Save dialog overlays the centre)
   sy := win_h - status_h()
   fill(0, sy, win_w, status_h(), C_HOVER)
-  if prompt_mode != 0 {
-    label := "Open path: "
-    if prompt_mode == 2 { label = "Save path: " }
-    draw_str(12, sy + 16, label, C_ACCENT)
-    draw_buf(12 + len(label) * char_w, sy + 16,
-             sub(prompt_buf, 0, prompt_len), C_WHITE)
-    cx := 12 + (len(label) + prompt_len) * char_w
-    fill(cx, sy + 5, 2, 14, C_ACCENT)
-  } else {
-    draw_buf(12, sy + 16, sub(path_buf, 0, path_len), C_WHITE)
-    if dirty {
-      draw_str(12 + path_len * char_w, sy + 16, " *", C_ACCENT)
-    }
-    pos := pos_buf
-    pn := append_to(pos, 0, "line ")
-    pn = append_int(pos, pn, line_of(cursor) + 1)
-    pn = append_to(pos, pn, " col ")
-    pn = append_int(pos, pn, col_of(cursor) + 1)
-    draw_buf(320, sy + 16, sub(pos, 0, pn), C_SECOND)
-    draw_buf(470, sy + 16, sub(status_buf, 0, status_len), C_MUTED)
+  base_y := sy + (status_h() + font_ascent - font_descent) / 2
+  draw_buf(12, base_y, sub(path_buf, 0, path_len), C_WHITE)
+  if dirty {
+    draw_str(12 + path_len * char_w, base_y, " *", C_ACCENT)
   }
+  pos := pos_buf
+  pn := append_to(pos, 0, "line ")
+  pn = append_int(pos, pn, line_of(cursor) + 1)
+  pn = append_to(pos, pn, " col ")
+  pn = append_int(pos, pn, col_of(cursor) + 1)
+  draw_buf(320, base_y, sub(pos, 0, pn), C_SECOND)
+  draw_buf(470, base_y, sub(status_buf, 0, status_len), C_MUTED)
+  if prompt_mode != 0 { draw_prompt_dialog() }
   if pix != 0 {
     XCopyArea(dpy, pix, win, gc, 0, 0, i32(win_w), i32(win_h), 0, 0)
   }
   XFlush(dpy)
+}
+// Open/Save dialog: a centred modal box, impossible to miss
+// (the old status-bar-only prompt looked like "nothing
+// happens" when Open/Save were clicked).
+fn dlg_w() -> i64 {
+  w := 640
+  if w > win_w - 80 { w = win_w - 80 }
+  if w < 320 { w = 320 }
+  ret w
+}
+fn dlg_h() -> i64 { ret line_h * 7 + 28 }
+fn dlg_x() -> i64 { ret (win_w - dlg_w()) / 2 }
+fn dlg_y() -> i64 { ret (win_h - dlg_h()) / 3 }
+fn dlg_btn_y() -> i64 { ret dlg_y() + dlg_h() - line_h - 24 }
+fn dlg_confirm_x() -> i64 { ret dlg_x() + dlg_w() - 224 }
+fn dlg_cancel_x() -> i64 { ret dlg_x() + dlg_w() - 112 }
+fn draw_prompt_dialog() !io {
+  x := dlg_x()
+  y := dlg_y()
+  w := dlg_w()
+  h := dlg_h()
+  fill(x - 2, y - 2, w + 4, h + 4, C_ACCENT)
+  fill(x, y, w, h, C_BG)
+  title := "Open file"
+  if prompt_mode == 2 { title = "Save file" }
+  draw_str(x + 20, y + 14 + font_ascent, title, C_WHITE)
+  fy := y + 28 + line_h
+  fill(x + 20, fy, w - 40, line_h + 12, C_HOVER)
+  text_y := fy + (line_h + 12 + font_ascent - font_descent) / 2
+  if prompt_len == 0 {
+    draw_str(x + 28, text_y,
+             "type a path, e.g. ~/my.tok or /tmp/my.tok",
+             C_MUTED)
+  } else {
+    // show the tail if the path is wider than the field
+    max_chars := (w - 56) / char_w
+    start := 0
+    if prompt_len > max_chars { start = prompt_len - max_chars }
+    draw_buf(x + 28, text_y,
+             sub(prompt_buf, start, prompt_len), C_WHITE)
+    cx := x + 28 + (prompt_cursor - start) * char_w
+    if prompt_cursor >= start {
+      fill(cx, fy + 5, 2, line_h + 2, C_ACCENT)
+    }
+  }
+  hint_y := fy + line_h + 12 + line_h
+  draw_str(x + 20, hint_y,
+           "Enter confirm   Esc cancel   Ctrl+A clear", C_SECOND)
+  draw_str(x + 20, hint_y + line_h,
+           "Relative = folder IDE started in; ~ = home.",
+           C_MUTED)
+  by := dlg_btn_y()
+  fill(dlg_confirm_x(), by, 100, line_h + 12, C_ACCENT)
+  confirm := "Open"
+  if prompt_mode == 2 { confirm = "Save" }
+  draw_str(dlg_confirm_x() +
+           (100 - len(confirm) * char_w) / 2,
+           by + (line_h + 12 + font_ascent - font_descent) / 2,
+           confirm, C_WHITE)
+  fill(dlg_cancel_x(), by, 92, line_h + 12, C_HOVER)
+  draw_str(dlg_cancel_x() + (92 - 6 * char_w) / 2,
+           by + (line_h + 12 + font_ascent - font_descent) / 2,
+           "Cancel", C_WHITE)
 }
 fn make_pixmap() !io {
   if pix != 0 { XFreePixmap(dpy, pix) }
@@ -772,12 +859,50 @@ fn do_asm() !io {
   asm_scroll = 0
   set_status("assembly generated")
 }
+fn set_status_path(prefix:[]u8, path:[]u8) {
+  status_len = append_to(status_buf, 0, prefix)
+  status_len = append_to(status_buf, status_len, path)
+}
+// Expand a leading ~ or ~/ to $HOME into exp_buf. Returns
+// false for ~user (unsupported) so the caller can say so.
+fn expand_path() -> bool !io {
+  if prompt_len == 0 || prompt_buf[0] != '~' {
+    exp_len = copy_to(exp_buf, sub(prompt_buf, 0, prompt_len))
+    ret true
+  }
+  if prompt_len > 1 && prompt_buf[1] != '/' { ret false }
+  home := getenv("HOME\0")
+  if home == 0 { ret false }
+  n := 0
+  for home != 0 {
+    // read C string byte by byte via a 1-byte slice view:
+    // memcpy into exp_buf chunks is overkill; use addr trick
+    // through a scratch copy of the pointer bytes is not
+    // available, so copy with memcpy one byte at a time.
+    one := sub(exp_buf, n, n + 1)
+    memcpy(addr(one), home + n, 1)
+    if exp_buf[n] == 0 { break }
+    n += 1
+    if n >= len(exp_buf) - prompt_len { ret false }
+  }
+  exp_len = append_to(exp_buf, n, sub(prompt_buf, 1, prompt_len))
+  ret true
+}
 fn do_open() !io {
+  if prompt_len == 0 {
+    set_status("open: type a path first")
+    ret
+  }
+  if !expand_path() {
+    set_status("open failed: ~user paths not supported, use ~/...")
+    ret
+  }
   mark := arena_mark()
-  got := readfile(sub(prompt_buf, 0, prompt_len))
+  got := readfile(sub(exp_buf, 0, exp_len))
   if len(got) == 0 {
     arena_reset(mark)
-    set_status("open failed (missing or empty file)")
+    set_status_path("open failed (missing, empty, or folder): ",
+                    sub(exp_buf, 0, exp_len))
     ret
   }
   text_len = copy_to(text, got)
@@ -786,22 +911,99 @@ fn do_open() !io {
   scroll_line = 0
   dirty = false
   cur_example = 0 - 1
-  path_len = copy_to(path_buf, sub(prompt_buf, 0, prompt_len))
-  set_status("opened")
+  path_len = copy_to(path_buf, sub(exp_buf, 0, exp_len))
+  path_known = true
+  set_status_path("opened ", sub(path_buf, 0, path_len))
 }
 fn do_save() !io {
-  if writefile(sub(prompt_buf, 0, prompt_len),
+  if prompt_len == 0 {
+    set_status("save: type a path first")
+    ret
+  }
+  if !expand_path() {
+    set_status("save failed: ~user paths not supported, use ~/...")
+    ret
+  }
+  if writefile(sub(exp_buf, 0, exp_len),
                sub(text, 0, text_len)) {
-    path_len = copy_to(path_buf, sub(prompt_buf, 0, prompt_len))
+    path_len = copy_to(path_buf, sub(exp_buf, 0, exp_len))
+    path_known = true
     dirty = false
-    set_status("saved")
+    set_status_path("saved ", sub(path_buf, 0, path_len))
   } else {
-    set_status("save failed")
+    set_status_path("save failed (folder missing?): ",
+                    sub(exp_buf, 0, exp_len))
   }
 }
 fn start_prompt(mode:i64) {
   prompt_mode = mode
-  prompt_len = copy_to(prompt_buf, sub(path_buf, 0, path_len))
+  // Prefill only a real file path. An example name like
+  // hello.tok prefilled silently saved/opened the wrong
+  // thing and looked like the buttons did nothing.
+  if path_known {
+    prompt_len = copy_to(prompt_buf, sub(path_buf, 0, path_len))
+  } else {
+    prompt_len = 0
+  }
+  prompt_cursor = prompt_len
+}
+fn confirm_prompt() !io {
+  mode := prompt_mode
+  prompt_mode = 0
+  if mode == 1 { do_open() } else { do_save() }
+}
+// One prompt key. Split out of handle_key so --selftest can
+// drive it headless. c is the typed byte (0 if none).
+fn prompt_key(keysym:i64, ctrl:bool, c:u8) !io {
+  if keysym == 0xff1b { prompt_mode = 0; ret }
+  if keysym == 0xff0d || keysym == 0xff8d {
+    confirm_prompt()
+    ret
+  }
+  if ctrl && (keysym == 97 || keysym == 117) {
+    prompt_len = 0
+    prompt_cursor = 0
+    ret
+  }
+  if keysym == 0xff08 {
+    if prompt_cursor > 0 {
+      for i in prompt_cursor..prompt_len {
+        prompt_buf[i - 1] = prompt_buf[i]
+      }
+      prompt_len -= 1
+      prompt_cursor -= 1
+    }
+    ret
+  }
+  if keysym == 0xffff {
+    if prompt_cursor < prompt_len {
+      for i in prompt_cursor + 1..prompt_len {
+        prompt_buf[i - 1] = prompt_buf[i]
+      }
+      prompt_len -= 1
+    }
+    ret
+  }
+  if keysym == 0xff51 {
+    if prompt_cursor > 0 { prompt_cursor -= 1 }
+    ret
+  }
+  if keysym == 0xff53 {
+    if prompt_cursor < prompt_len { prompt_cursor += 1 }
+    ret
+  }
+  if keysym == 0xff50 { prompt_cursor = 0; ret }
+  if keysym == 0xff57 { prompt_cursor = prompt_len; ret }
+  if c >= 32 && c < 127 && prompt_len < len(prompt_buf) {
+    i := prompt_len
+    for i > prompt_cursor {
+      prompt_buf[i] = prompt_buf[i - 1]
+      i -= 1
+    }
+    prompt_buf[prompt_cursor] = c
+    prompt_len += 1
+    prompt_cursor += 1
+  }
 }
 
 // ---------------------------------------------------------- input
@@ -813,23 +1015,13 @@ fn handle_key() -> bool !io {
   state := get_i32(ev, 80)
   ctrl := state % 8 >= 4
   if prompt_mode != 0 {
-    if keysym == 0xff1b { prompt_mode = 0; ret true }
-    if keysym == 0xff0d {
-      mode := prompt_mode
-      prompt_mode = 0
-      if mode == 1 { do_open() } else { do_save() }
-      ret true
-    }
-    if keysym == 0xff08 {
-      if prompt_len > 0 { prompt_len -= 1 }
-      ret true
-    }
-    for i in 0..i64(n) {
-      c := key_buf[i]
-      if c >= 32 && c < 127 && prompt_len < len(prompt_buf) {
-        prompt_buf[prompt_len] = c
-        prompt_len += 1
+    if n > 0 {
+      for i in 0..i64(n) {
+        prompt_key(keysym, ctrl, key_buf[i])
+        if prompt_mode == 0 { ret true }
       }
+    } else {
+      prompt_key(keysym, ctrl, 0)
     }
     ret true
   }
@@ -889,6 +1081,22 @@ fn handle_button(x:i64, y:i64, button:i64) !io {
     ret
   }
   if button != 1 { ret }
+  if prompt_mode != 0 {
+    by := dlg_btn_y()
+    if y >= by && y < by + line_h + 12 {
+      if x >= dlg_confirm_x() && x < dlg_confirm_x() + 100 {
+        confirm_prompt()
+        ret
+      }
+      if x >= dlg_cancel_x() && x < dlg_cancel_x() + 92 {
+        prompt_mode = 0
+        ret
+      }
+    }
+    // modal: only the top-bar Open/Save buttons still work
+    // (to switch mode); other clicks are ignored.
+    if y >= top_h() { ret }
+  }
   if y < top_h() {
     for i in 0..6 {
       if x >= btn_x(i) && x < btn_x(i) + btn_w(i) {
@@ -904,8 +1112,10 @@ fn handle_button(x:i64, y:i64, button:i64) !io {
   }
   if x < sidebar_w() {
     for i in 0..6 {
-      ey := top_h() + 36 + i * 28
-      if y >= ey - 16 && y < ey + 8 { load_example(i) }
+      if y >= rail_highlight_y(i) &&
+         y < rail_highlight_y(i) + rail_row_h() {
+        load_example(i)
+      }
     }
     ret
   }
@@ -1046,6 +1256,51 @@ fn selftest() -> i64 !io {
     arena_reset(mark)
   }
   check("arena-reset-reclaims", arena_mark() == mark)
+  // Layout: heading never under the first row highlight,
+  // at default and at a larger font's metrics.
+  check("rail-heading-clear",
+        rail_highlight_y(0) > rail_heading_y() + font_descent)
+  save_ascent := font_ascent
+  save_descent := font_descent
+  save_line_h := line_h
+  save_char_w := char_w
+  font_ascent = 16
+  font_descent = 5
+  line_h = 26
+  char_w = 10
+  check("rail-heading-clear-big-font",
+        rail_highlight_y(0) > rail_heading_y() + font_descent &&
+        btn_w(4) >= 4 * char_w + 24 &&
+        dlg_w() <= win_w - 80 && dlg_h() < win_h)
+  font_ascent = save_ascent
+  font_descent = save_descent
+  line_h = save_line_h
+  char_w = save_char_w
+  // Prompt editing, driven headless through prompt_key.
+  path_known = false
+  start_prompt(2)
+  check("prompt-starts-empty-for-example", prompt_len == 0)
+  for c in "~/x.tok" { prompt_key(0, false, c) }
+  check("prompt-typing",
+        buf_eq(prompt_buf, prompt_len, "~/x.tok") &&
+        prompt_cursor == 7)
+  prompt_key(0xff51, false, 0)
+  prompt_key(0, false, 'y')
+  check("prompt-insert-mid",
+        buf_eq(prompt_buf, prompt_len, "~/x.toky") ||
+        buf_eq(prompt_buf, prompt_len, "~/x.toyk"))
+  prompt_key(97, true, 0)
+  check("prompt-ctrl-a-clears", prompt_len == 0)
+  prompt_key(0xff1b, false, 0)
+  check("prompt-esc-cancels", prompt_mode == 0)
+  // ~ expansion against the real HOME.
+  start_prompt(1)
+  for c in "~/tok-selftest-nope.tok" { prompt_key(0, false, c) }
+  check("expand-tilde", expand_path() && exp_len > 10 &&
+        exp_buf[0] == '/' &&
+        contains(exp_buf, exp_len, "tok-selftest-nope.tok"))
+  prompt_mode = 0
+  load_example(0)
   if fails == 0 {
     print("selftest: all passed\n")
     ret 0
@@ -1095,13 +1350,39 @@ fn main() -> i64 !io {
   put_i64(atom_buf, 0, wm_delete)
   XSetWMProtocols(dpy, win, addr(atom_buf), 1)
   gc = XCreateGC(dpy, win, 0, 0)
-  font := XLoadFont(dpy, "fixed\0")
+  // TOK_IDE_FONT overrides the X font (e.g. 9x15 on a big
+  // display); layout derives from the loaded font's metrics.
+  font_name := alloc(u8, 128)
+  font_name_len := copy_to(font_name, "fixed\0")
+  env_font := getenv("TOK_IDE_FONT\0")
+  if env_font != 0 {
+    n := 0
+    for n < 120 {
+      one := sub(font_name, n, n + 1)
+      memcpy(addr(one), env_font + n, 1)
+      if font_name[n] == 0 { break }
+      n += 1
+    }
+    font_name[n] = 0
+    font_name_len = n + 1
+  }
+  font := XLoadFont(dpy, sub(font_name, 0, font_name_len))
   if font != 0 {
     XSetFont(dpy, gc, font)
     fs := XQueryFont(dpy, font)
     if fs != 0 {
-      w := i64(XTextWidth(fs, "M"))
-      if w >= 5 && w <= 12 { char_w = w }
+      // XFontStruct: max_bounds.width at 72 (i16),
+      // ascent at 88, descent at 92 (i32 each).
+      fb := alloc(u8, 96)
+      memcpy(addr(fb), fs, 96)
+      w := i64(fb[72]) + i64(fb[73]) * 256
+      if w >= 5 && w <= 16 { char_w = w }
+      a := get_i32(fb, 88)
+      d := get_i32(fb, 92)
+      if a >= 6 && a <= 32 { font_ascent = a }
+      if d >= 0 && d <= 16 { font_descent = d }
+      line_h = font_ascent + font_descent + 5
+      if line_h < 15 { line_h = 15 }
     }
   }
   XMapWindow(dpy, win)
