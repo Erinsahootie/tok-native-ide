@@ -1,0 +1,1111 @@
+// ide.tok -- the native Tok IDE, written in Tok itself.
+//
+// It talks to Xlib (libX11) through `extern fn` C interop: no GUI
+// library bindings, no C shim, no Rust. Pointers are i64, buffers
+// are []u8 slices passed with addr(), XEvent is a 256-byte buffer
+// whose fields are read at their documented ABI offsets.
+//
+// On Wayland this runs through XWayland (DISPLAY is set there);
+// there is no native Wayland protocol code here -- that would need
+// structs/callbacks Tok does not have yet. See README.md.
+//
+// Layout (Pluto colours, less is better, no menu bar/hamburger):
+//   top bar    title, Run / Asm / target / opt / Open / Save,
+//              token counter
+//   left rail  the six examples
+//   centre     editor with syntax highlighting + line numbers
+//   bottom     Output pane | Assembly pane
+//   status     file, cursor, message (Open/Save prompt lives here)
+//
+// Keys: typing, arrows/Home/End/PgUp/PgDn, Tab = two spaces,
+// Ctrl+R run, Ctrl+S save, Ctrl+O open, Ctrl+Q quit.
+// Mouse: click examples/buttons/editor, wheel scrolls panes.
+// Headless: --selftest (logic checks, no display), --demo
+// (open, load fib, run, assemble, draw, exit), --screenshot f.ppm.
+
+// ---------------------------------------------------------- Xlib
+extern fn XOpenDisplay(name:i64) -> i64 !io
+extern fn XDefaultScreen(dpy:i64) -> i32 !io
+extern fn XDefaultRootWindow(dpy:i64) -> i64 !io
+extern fn XDefaultDepth(dpy:i64, screen:i32) -> i32 !io
+extern fn XCreateSimpleWindow(dpy:i64, root:i64, x:i32, y:i32,
+  w:i32, h:i32, border_w:i32, border:i64, bg:i64) -> i64 !io
+extern fn XSelectInput(dpy:i64, win:i64, mask:i64) -> i32 !io
+extern fn XMapWindow(dpy:i64, win:i64) -> i32 !io
+extern fn XStoreName(dpy:i64, win:i64, name:[]u8) -> i32 !io
+extern fn XCreateGC(dpy:i64, win:i64, mask:i64, values:i64) -> i64 !io
+extern fn XSetForeground(dpy:i64, gc:i64, color:i64) -> i32 !io
+extern fn XFillRectangle(dpy:i64, win:i64, gc:i64, x:i32, y:i32,
+  w:i32, h:i32) -> i32 !io
+extern fn XDrawRectangle(dpy:i64, win:i64, gc:i64, x:i32, y:i32,
+  w:i32, h:i32) -> i32 !io
+extern fn XDrawString(dpy:i64, win:i64, gc:i64, x:i32, y:i32,
+  s:[]u8) -> i32 !io
+extern fn XNextEvent(dpy:i64, ev:[]u8) -> i32 !io
+extern fn XLookupString(ev:i64, buf:[]u8, keysym:i64,
+  compose:i64) -> i32 !io
+extern fn XFlush(dpy:i64) -> i32 !io
+extern fn XSync(dpy:i64, discard:i32) -> i32 !io
+extern fn XCloseDisplay(dpy:i64) -> i32 !io
+extern fn XLoadFont(dpy:i64, name:[]u8) -> i64 !io
+extern fn XSetFont(dpy:i64, gc:i64, font:i64) -> i32 !io
+extern fn XQueryFont(dpy:i64, font:i64) -> i64 !io
+extern fn XTextWidth(fs:i64, s:[]u8) -> i32
+extern fn XInternAtom(dpy:i64, name:i64, only:i32) -> i64 !io
+extern fn XSetWMProtocols(dpy:i64, win:i64, atoms:i64,
+  count:i32) -> i32 !io
+extern fn XCreatePixmap(dpy:i64, win:i64, w:i32, h:i32,
+  depth:i32) -> i64 !io
+extern fn XFreePixmap(dpy:i64, pix:i64) -> i32 !io
+extern fn XCopyArea(dpy:i64, src:i64, dst:i64, gc:i64, sx:i32,
+  sy:i32, w:i32, h:i32, dx:i32, dy:i32) -> i32 !io
+extern fn XGetImage(dpy:i64, win:i64, x:i32, y:i32, w:i32, h:i32,
+  mask:i64, format:i32) -> i64 !io
+extern fn XDestroyImage(img:i64) -> i32 !io
+extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
+extern fn system(cmd:[]u8) -> i32 !io
+
+// ---------------------------------------------------------- state
+// Pluto palette (exact): base, hover/selected, accent, secondary,
+// white. Muted grey is only for comments/line numbers.
+C_BG := 0x2E2E2E
+C_HOVER := 0x434343
+C_ACCENT := 0x3E88FF
+C_SECOND := 0xA1C0EB
+C_WHITE := 0xFFFFFF
+C_MUTED := 0x9A9A9A
+
+dpy := 0
+win := 0
+gc := 0
+pix := 0
+drawable := 0
+depth := 24
+char_w := 6
+line_h := 15
+win_w := 1100
+win_h := 700
+wm_delete := 0
+
+text := alloc(u8, 262144)
+text_len := 0
+cursor := 0
+scroll_line := 0
+dirty := false
+cur_example := 0
+
+out_buf := alloc(u8, 65536)
+out_len := 0
+out_scroll := 0
+asm_buf := alloc(u8, 1048576)
+asm_len := 0
+asm_scroll := 0
+
+path_buf := alloc(u8, 512)
+path_len := 0
+prompt_mode := 0          // 0 none, 1 open, 2 save
+prompt_buf := alloc(u8, 512)
+prompt_len := 0
+status_buf := alloc(u8, 256)
+status_len := 0
+base_buf := alloc(u8, 512)
+base_len := 0
+cmd_buf := alloc(u8, 2048)
+ev := alloc(u8, 256)
+key_buf := alloc(u8, 64)
+keysym_buf := alloc(u8, 8)
+atom_buf := alloc(u8, 8)
+
+target_riscv := false
+opt := true
+run_len := 0              // scan_run results (no structs yet)
+run_kind := 0
+
+// ---------------------------------------------------------- bytes
+fn copy_to(dst:[]u8, src:[]u8) -> i64 {
+  n := len(src)
+  if n > len(dst) { n = len(dst) }
+  for i in 0..n { dst[i] = src[i] }
+  ret n
+}
+fn append_to(dst:[]u8, at:i64, src:[]u8) -> i64 {
+  n := at
+  for i in 0..len(src) {
+    if n < len(dst) { dst[n] = src[i]; n += 1 }
+  }
+  ret n
+}
+fn append_int(dst:[]u8, at:i64, v:i64) -> i64 {
+  if v == 0 { ret append_to(dst, at, "0") }
+  neg := v < 0
+  n := v
+  tmp := alloc(u8, 24)
+  k := 0
+  for n != 0 {
+    d := n % 10
+    if d < 0 { d = 0 - d }
+    tmp[k] = u8(d) + '0'
+    k += 1
+    n = n / 10
+  }
+  out := at
+  if neg { out = append_to(dst, out, "-") }
+  for k > 0 {
+    k -= 1
+    if out < len(dst) { dst[out] = tmp[k]; out += 1 }
+  }
+  ret out
+}
+fn buf_eq(buf:[]u8, n:i64, lit:[]u8) -> bool {
+  if n != len(lit) { ret false }
+  for i in 0..n {
+    if buf[i] != lit[i] { ret false }
+  }
+  ret true
+}
+fn slice_eq(a:[]u8, b:[]u8) -> bool {
+  if len(a) != len(b) { ret false }
+  for i in 0..len(a) {
+    if a[i] != b[i] { ret false }
+  }
+  ret true
+}
+fn contains(buf:[]u8, n:i64, needle:[]u8) -> bool {
+  if len(needle) == 0 || len(needle) > n { ret false }
+  for i in 0..n - len(needle) + 1 {
+    ok := true
+    for j in 0..len(needle) {
+      if buf[i + j] != needle[j] { ok = false }
+    }
+    if ok { ret true }
+  }
+  ret false
+}
+fn set_status(msg:[]u8) {
+  status_len = copy_to(status_buf, msg)
+}
+fn get_i32(buf:[]u8, off:i64) -> i64 {
+  v := i64(buf[off]) + i64(buf[off + 1]) * 256 +
+       i64(buf[off + 2]) * 65536 + i64(buf[off + 3]) * 16777216
+  if v >= 2147483648 { v -= 4294967296 }
+  ret v
+}
+fn get_i64(buf:[]u8, off:i64) -> i64 {
+  v := 0
+  k := 7
+  for k >= 0 {
+    v = v * 256 + i64(buf[off + k])
+    k -= 1
+  }
+  ret v
+}
+fn put_i64(buf:[]u8, off:i64, v:i64) {
+  x := v
+  for i in 0..8 {
+    buf[off + i] = u8(x % 256)
+    x = x / 256
+  }
+}
+
+// ---------------------------------------------------------- examples
+// Embedded copies of examples/*.tok (em dash in comments written
+// as - so the fixed X font can draw them).
+fn example_name(i:i64) -> []u8 {
+  if i == 0 { ret "hello" }
+  if i == 1 { ret "fib" }
+  if i == 2 { ret "fizzbuzz" }
+  if i == 3 { ret "primes" }
+  if i == 4 { ret "strings" }
+  ret "bench"
+}
+fn example_src(i:i64) -> []u8 {
+  if i == 0 { ret "// hello.tok - smallest useful Tok program\nfn main() !io {\n  print(\"hello from tok\\n\")\n}\n" }
+  if i == 1 { ret "// fib.tok - recursion, slices, a range loop\nfn fib(n:i64) -> i64 {\n  if n < 2 { ret n }\n  ret fib(n-1) + fib(n-2)\n}\nfn sum(xs:[]i64) -> i64 {\n  s := 0\n  for x in xs { s += x }\n  ret s\n}\nfn main() !io {\n  for i in 0..11 {\n    print(fib(i))\n    print(\" \")\n  }\n  print(\"\\n\")\n  print(\"sum=\")\n  print(sum([10, 20, 12]))\n  print(\"\\n\")\n}\n" }
+  if i == 2 { ret "// fizzbuzz.tok - conditionals and modulo\nfn main() !io {\n  for i in 1..16 {\n    if i % 15 == 0 { print(\"FizzBuzz\\n\") }\n    else if i % 3 == 0 { print(\"Fizz\\n\") }\n    else if i % 5 == 0 { print(\"Buzz\\n\") }\n    else { print(i); print(\"\\n\") }\n  }\n}\n" }
+  if i == 3 { ret "// primes.tok - nested loops, break, bool\nfn is_prime(n:i64) -> bool {\n  if n < 2 { ret false }\n  d := 2\n  for d * d <= n {\n    if n % d == 0 { ret false }\n    d += 1\n  }\n  ret true\n}\nfn main() !io {\n  count := 0\n  for n in 2..50 {\n    if is_prime(n) {\n      print(n)\n      print(\" \")\n      count += 1\n    }\n  }\n  print(\"\\ncount=\")\n  print(count)\n  print(\"\\n\")\n}\n" }
+  if i == 4 { ret "// strings.tok - []u8 manipulation, arena alloc, mutation\nfn count_vowels(s:[]u8) -> i64 {\n  n := 0\n  for c in s {\n    if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {\n      n += 1\n    }\n  }\n  ret n\n}\nfn main() !io {\n  word := \"assembly\"\n  print(word)\n  print(\" len=\")\n  print(len(word))\n  print(\" vowels=\")\n  print(count_vowels(word))\n  print(\"\\nreversed=\")\n  rev := alloc(u8, len(word))\n  i := 0\n  for i < len(word) {\n    rev[i] = word[len(word) - 1 - i]\n    i += 1\n  }\n  print(rev)\n  print(\"\\n\")\n}\n" }
+  if i == 5 { ret "// bench.tok - hot loop: register locals + strength reduction matter here\nfn main() !io {\n  xs := alloc(i64, 1024)\n  for i in 0..len(xs) { xs[i] = i * 8 }\n  total := 0\n  for round in 0..200000 {\n    for i in 0..len(xs) {\n      total += xs[i]\n    }\n  }\n  print(total)\n  print(\"\\n\")\n}\n" }
+  ret ""
+}
+fn load_example(i:i64) {
+  cur_example = i
+  src := example_src(i)
+  text_len = copy_to(text, src)
+  cursor = 0
+  scroll_line = 0
+  dirty = false
+  path_len = append_to(path_buf, 0, example_name(i))
+  path_len = append_to(path_buf, path_len, ".tok")
+  set_status("example loaded - Run it, or edit freely")
+}
+
+// ---------------------------------------------------------- lexing
+// One scanner serves syntax highlighting and the token counter,
+// mirroring tokc's lexer: comments and whitespace are not tokens,
+// strings/chars are one token, two-char operators are one token.
+fn is_alpha(c:u8) -> bool {
+  ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+fn is_digit(c:u8) -> bool { ret c >= '0' && c <= '9' }
+fn word_is(buf:[]u8, off:i64, n:i64, lit:[]u8) -> bool {
+  if n != len(lit) { ret false }
+  for i in 0..n {
+    if buf[off + i] != lit[i] { ret false }
+  }
+  ret true
+}
+fn is_keyword(buf:[]u8, off:i64, n:i64) -> bool {
+  ret word_is(buf, off, n, "fn") || word_is(buf, off, n, "ret") ||
+      word_is(buf, off, n, "if") || word_is(buf, off, n, "else") ||
+      word_is(buf, off, n, "for") || word_is(buf, off, n, "in") ||
+      word_is(buf, off, n, "break") ||
+      word_is(buf, off, n, "continue") ||
+      word_is(buf, off, n, "true") || word_is(buf, off, n, "false") ||
+      word_is(buf, off, n, "extern")
+}
+fn is_type_or_builtin(buf:[]u8, off:i64, n:i64) -> bool {
+  ret word_is(buf, off, n, "i64") || word_is(buf, off, n, "i32") ||
+      word_is(buf, off, n, "u8") || word_is(buf, off, n, "bool") ||
+      word_is(buf, off, n, "void") || word_is(buf, off, n, "print") ||
+      word_is(buf, off, n, "eprint") || word_is(buf, off, n, "len") ||
+      word_is(buf, off, n, "alloc") || word_is(buf, off, n, "sub") ||
+      word_is(buf, off, n, "addr") ||
+      word_is(buf, off, n, "readfile") ||
+      word_is(buf, off, n, "writefile") ||
+      word_is(buf, off, n, "nargs") || word_is(buf, off, n, "arg") ||
+      word_is(buf, off, n, "exit")
+}
+// Scan one run starting at off (off < end). Sets run_len/run_kind:
+// 0 plain, 1 keyword/builtin, 2 string/char, 3 number, 4 comment,
+// 5 type, 6 whitespace.
+fn scan_run(buf:[]u8, off:i64, end:i64) {
+  c := buf[off]
+  run_kind = 0
+  run_len = 1
+  if c == ' ' || c == 9 || c == 13 {
+    run_kind = 6
+    ret
+  }
+  if c == '/' && off + 1 < end && buf[off + 1] == '/' {
+    run_kind = 4
+    run_len = 0
+    for off + run_len < end && buf[off + run_len] != 10 {
+      run_len += 1
+    }
+    ret
+  }
+  if c == '"' {
+    run_kind = 2
+    run_len = 1
+    for off + run_len < end && buf[off + run_len] != '"' &&
+        buf[off + run_len] != 10 {
+      if buf[off + run_len] == 92 { run_len += 1 }
+      run_len += 1
+    }
+    if off + run_len < end && buf[off + run_len] == '"' {
+      run_len += 1
+    }
+    ret
+  }
+  if c == 39 {
+    run_kind = 2
+    run_len = 1
+    for off + run_len < end && buf[off + run_len] != 39 &&
+        buf[off + run_len] != 10 {
+      if buf[off + run_len] == 92 { run_len += 1 }
+      run_len += 1
+    }
+    if off + run_len < end && buf[off + run_len] == 39 {
+      run_len += 1
+    }
+    ret
+  }
+  if is_digit(c) {
+    run_kind = 3
+    run_len = 0
+    for off + run_len < end &&
+        (is_digit(buf[off + run_len]) ||
+         is_alpha(buf[off + run_len]) || buf[off + run_len] == '_') {
+      run_len += 1
+    }
+    ret
+  }
+  if is_alpha(c) {
+    run_len = 0
+    for off + run_len < end &&
+        (is_alpha(buf[off + run_len]) ||
+         is_digit(buf[off + run_len])) {
+      run_len += 1
+    }
+    if is_keyword(buf, off, run_len) { run_kind = 1 }
+    else if is_type_or_builtin(buf, off, run_len) { run_kind = 5 }
+    ret
+  }
+  if off + 1 < end {
+    c2 := buf[off + 1]
+    if (c == '-' && c2 == '>') || (c == '.' && c2 == '.') ||
+       (c == ':' && c2 == '=') || (c == '=' && c2 == '=') ||
+       (c == '!' && c2 == '=') || (c == '<' && c2 == '=') ||
+       (c == '>' && c2 == '=') || (c == '&' && c2 == '&') ||
+       (c == '|' && c2 == '|') || (c == '+' && c2 == '=') ||
+       (c == '-' && c2 == '=') || (c == '*' && c2 == '=') {
+      run_len = 2
+    }
+  }
+}
+fn count_tokens(buf:[]u8, n:i64) -> i64 {
+  count := 0
+  i := 0
+  for i < n {
+    if buf[i] == 10 { i += 1; continue }
+    scan_run(buf, i, n)
+    if run_kind != 4 && run_kind != 6 { count += 1 }
+    i += run_len
+  }
+  ret count
+}
+fn kind_color(kind:i64) -> i64 {
+  if kind == 1 { ret C_ACCENT }
+  if kind == 2 || kind == 3 || kind == 5 { ret C_SECOND }
+  if kind == 4 { ret C_MUTED }
+  ret C_WHITE
+}
+
+// ---------------------------------------------------------- editor
+fn total_lines(buf:[]u8, n:i64) -> i64 {
+  lines := 1
+  for i in 0..n {
+    if buf[i] == 10 { lines += 1 }
+  }
+  ret lines
+}
+fn line_of(pos:i64) -> i64 {
+  line := 0
+  for i in 0..pos {
+    if text[i] == 10 { line += 1 }
+  }
+  ret line
+}
+fn line_start(pos:i64) -> i64 {
+  i := pos
+  for i > 0 && text[i - 1] != 10 { i -= 1 }
+  ret i
+}
+fn col_of(pos:i64) -> i64 { ret pos - line_start(pos) }
+fn pos_of_line_col(line:i64, col:i64) -> i64 {
+  i := 0
+  cur := 0
+  for i < text_len && cur < line {
+    if text[i] == 10 { cur += 1 }
+    i += 1
+  }
+  start := i
+  for i < text_len && text[i] != 10 && i - start < col { i += 1 }
+  ret i
+}
+fn insert_byte(c:u8) {
+  if text_len >= len(text) { ret }
+  i := text_len
+  for i > cursor {
+    text[i] = text[i - 1]
+    i -= 1
+  }
+  text[cursor] = c
+  text_len += 1
+  cursor += 1
+  dirty = true
+}
+fn insert_str(s:[]u8) {
+  for i in 0..len(s) { insert_byte(s[i]) }
+}
+fn delete_back() {
+  if cursor == 0 { ret }
+  for i in cursor..text_len { text[i - 1] = text[i] }
+  text_len -= 1
+  cursor -= 1
+  dirty = true
+}
+fn delete_fwd() {
+  if cursor >= text_len { ret }
+  for i in cursor + 1..text_len { text[i - 1] = text[i] }
+  text_len -= 1
+  dirty = true
+}
+fn move_vertical(delta:i64) {
+  line := line_of(cursor) + delta
+  if line < 0 { line = 0 }
+  cursor = pos_of_line_col(line, col_of(cursor))
+}
+fn ensure_cursor_visible(visible:i64) {
+  line := line_of(cursor)
+  if line < scroll_line { scroll_line = line }
+  if line >= scroll_line + visible {
+    scroll_line = line - visible + 1
+  }
+  if scroll_line < 0 { scroll_line = 0 }
+}
+
+// ---------------------------------------------------------- layout
+fn sidebar_w() -> i64 { ret 148 }
+fn top_h() -> i64 { ret 42 }
+fn status_h() -> i64 { ret 24 }
+fn editor_x() -> i64 { ret sidebar_w() }
+fn editor_y() -> i64 { ret top_h() }
+fn editor_w() -> i64 { ret win_w - sidebar_w() }
+fn editor_h() -> i64 {
+  ret (win_h - top_h() - status_h()) * 58 / 100
+}
+fn bottom_y() -> i64 { ret top_h() + editor_h() }
+fn bottom_h() -> i64 { ret win_h - bottom_y() - status_h() }
+fn editor_visible() -> i64 {
+  v := (editor_h() - 8) / line_h
+  if v < 1 { ret 1 }
+  ret v
+}
+// Top-bar buttons: 0 Run, 1 Asm, 2 target, 3 opt, 4 Open, 5 Save.
+fn btn_x(i:i64) -> i64 {
+  x := sidebar_w() + 12
+  for j in 0..i { x += btn_w(j) + 8 }
+  ret x
+}
+fn btn_w(i:i64) -> i64 {
+  if i == 2 { ret 96 }
+  if i == 3 { ret 80 }
+  ret 64
+}
+fn btn_label(i:i64) -> []u8 {
+  if i == 0 { ret "Run" }
+  if i == 1 { ret "Asm" }
+  if i == 2 {
+    if target_riscv { ret "RISC-V" }
+    ret "x86-64"
+  }
+  if i == 3 {
+    if opt { ret "opt" }
+    ret "no-opt"
+  }
+  if i == 4 { ret "Open" }
+  ret "Save"
+}
+
+// ---------------------------------------------------------- drawing
+fn set_fg(color:i64) !io {
+  XSetForeground(dpy, gc, color)
+}
+fn fill(x:i64, y:i64, w:i64, h:i64, color:i64) !io {
+  if w <= 0 || h <= 0 { ret }
+  set_fg(color)
+  XFillRectangle(dpy, drawable, gc, i32(x), i32(y), i32(w), i32(h))
+}
+fn draw_str(x:i64, y:i64, s:[]u8, color:i64) !io {
+  if len(s) == 0 { ret }
+  set_fg(color)
+  XDrawString(dpy, drawable, gc, i32(x), i32(y), s)
+}
+fn draw_buf(x:i64, y:i64, s:[]u8, color:i64) !io {
+  draw_str(x, y, s, color)
+}
+fn draw_int(x:i64, y:i64, v:i64, color:i64) !io {
+  tmp := alloc(u8, 24)
+  n := append_int(tmp, 0, v)
+  draw_buf(x, y, sub(tmp, 0, n), color)
+}
+// Draw one editor line with highlighting; returns nothing.
+fn draw_code_line(x:i64, y:i64, start:i64, end:i64) !io {
+  i := start
+  cx := x
+  for i < end {
+    scan_run(text, i, end)
+    if run_kind != 6 {
+      draw_buf(cx, y, sub(text, i, i + run_len), kind_color(run_kind))
+    }
+    cx += run_len * char_w
+    i += run_len
+  }
+}
+// Pane geometry via globals: Tok functions take at most six
+// argument registers (extern fn spills to the stack, Tok fn
+// does not -- yet).
+pane_x := 0
+pane_y := 0
+pane_w := 0
+pane_h := 0
+pane_scroll := 0
+fn draw_plain_pane(title:[]u8, buf:[]u8, asm_mode:bool) !io {
+  x := pane_x
+  y := pane_y
+  w := pane_w
+  h := pane_h
+  n := len(buf)
+  scroll := pane_scroll
+  fill(x, y, w, 22, C_HOVER)
+  draw_str(x + 10, y + 15, title, C_WHITE)
+  visible := (h - 30) / line_h
+  if visible < 1 { visible = 1 }
+  line := 0
+  i := 0
+  drawn := 0
+  for i <= n && drawn < visible {
+    start := i
+    for i < n && buf[i] != 10 { i += 1 }
+    if line >= scroll {
+      color := C_WHITE
+      if asm_mode && start < i {
+        if buf[start] == '#' { color = C_MUTED }
+        else if buf[start] != ' ' { color = C_SECOND }
+      }
+      max_chars := (w - 16) / char_w
+      shown := i - start
+      if shown > max_chars { shown = max_chars }
+      draw_buf(x + 8, y + 38 + drawn * line_h,
+               sub(buf, start, start + shown), color)
+      drawn += 1
+    }
+    line += 1
+    i += 1
+  }
+}
+fn draw() !io {
+  ensure_cursor_visible(editor_visible())
+  fill(0, 0, win_w, win_h, C_BG)
+  // top bar
+  fill(0, 0, win_w, top_h(), C_BG)
+  draw_str(14, 27, "Tok IDE", C_WHITE)
+  draw_str(14 + 7 * char_w, 27, " in tok", C_SECOND)
+  for i in 0..6 {
+    bx := btn_x(i)
+    bw := btn_w(i)
+    bg := C_HOVER
+    if i == 0 { bg = C_ACCENT }
+    fill(bx, 8, bw, 26, bg)
+    label := btn_label(i)
+    lx := bx + (bw - len(label) * char_w) / 2
+    draw_str(lx, 25, label, C_WHITE)
+  }
+  tokens := count_tokens(text, text_len)
+  tx := win_w - 190
+  draw_str(tx, 25, "tokens ", C_SECOND)
+  draw_int(tx + 7 * char_w, 25, tokens, C_WHITE)
+  // left rail: examples
+  fill(0, top_h(), sidebar_w(), win_h - top_h(), C_BG)
+  draw_str(14, top_h() + 24, "Examples", C_SECOND)
+  for i in 0..6 {
+    ey := top_h() + 36 + i * 28
+    if i == cur_example && !dirty {
+      fill(8, ey - 16, sidebar_w() - 16, 24, C_HOVER)
+      fill(8, ey - 16, 3, 24, C_ACCENT)
+    }
+    draw_str(20, ey, example_name(i), C_WHITE)
+  }
+  draw_str(14, top_h() + 36 + 6 * 28 + 18, "Ctrl+R run", C_MUTED)
+  draw_str(14, top_h() + 36 + 6 * 28 + 36, "Ctrl+S save", C_MUTED)
+  draw_str(14, top_h() + 36 + 6 * 28 + 54, "Ctrl+O open", C_MUTED)
+  // editor pane
+  ex := editor_x()
+  ey := editor_y()
+  ew := editor_w()
+  eh := editor_h()
+  fill(ex, ey, 1, eh + bottom_h(), C_HOVER)
+  visible := editor_visible()
+  line := 0
+  i := 0
+  drawn := 0
+  for i <= text_len && drawn < visible {
+    start := i
+    for i < text_len && text[i] != 10 { i += 1 }
+    if line >= scroll_line {
+      ly := ey + 20 + drawn * line_h
+      draw_int(ex + 8, ly, line + 1, C_MUTED)
+      draw_code_line(ex + 44, ly, start, i)
+      drawn += 1
+    }
+    line += 1
+    i += 1
+  }
+  // cursor
+  cline := line_of(cursor) - scroll_line
+  if cline >= 0 && cline < visible {
+    cx := ex + 44 + col_of(cursor) * char_w
+    cy := ey + 20 + cline * line_h
+    fill(cx, cy - 11, 2, 14, C_ACCENT)
+  }
+  // bottom panes: output | assembly
+  by := bottom_y()
+  bh := bottom_h()
+  fill(ex, by, ew, 1, C_HOVER)
+  ow := ew / 2
+  pane_x = ex + 1
+  pane_y = by + 1
+  pane_w = ow - 1
+  pane_h = bh - 1
+  pane_scroll = out_scroll
+  draw_plain_pane("Output", sub(out_buf, 0, out_len), false)
+  fill(ex + ow, by, 1, bh, C_HOVER)
+  asm_title := "Assembly (x86-64, opt)"
+  if target_riscv && opt { asm_title = "Assembly (RISC-V, opt)" }
+  if !target_riscv && !opt { asm_title = "Assembly (x86-64, no-opt)" }
+  if target_riscv && !opt { asm_title = "Assembly (RISC-V, no-opt)" }
+  pane_x = ex + ow + 1
+  pane_y = by + 1
+  pane_w = ew - ow - 1
+  pane_h = bh - 1
+  pane_scroll = asm_scroll
+  draw_plain_pane(asm_title, sub(asm_buf, 0, asm_len), true)
+  // status bar / prompt
+  sy := win_h - status_h()
+  fill(0, sy, win_w, status_h(), C_HOVER)
+  if prompt_mode != 0 {
+    label := "Open path: "
+    if prompt_mode == 2 { label = "Save path: " }
+    draw_str(12, sy + 16, label, C_ACCENT)
+    draw_buf(12 + len(label) * char_w, sy + 16,
+             sub(prompt_buf, 0, prompt_len), C_WHITE)
+    cx := 12 + (len(label) + prompt_len) * char_w
+    fill(cx, sy + 5, 2, 14, C_ACCENT)
+  } else {
+    draw_buf(12, sy + 16, sub(path_buf, 0, path_len), C_WHITE)
+    if dirty {
+      draw_str(12 + path_len * char_w, sy + 16, " *", C_ACCENT)
+    }
+    pos := alloc(u8, 64)
+    pn := append_to(pos, 0, "line ")
+    pn = append_int(pos, pn, line_of(cursor) + 1)
+    pn = append_to(pos, pn, " col ")
+    pn = append_int(pos, pn, col_of(cursor) + 1)
+    draw_buf(320, sy + 16, sub(pos, 0, pn), C_SECOND)
+    draw_buf(470, sy + 16, sub(status_buf, 0, status_len), C_MUTED)
+  }
+  if pix != 0 {
+    XCopyArea(dpy, pix, win, gc, 0, 0, i32(win_w), i32(win_h), 0, 0)
+  }
+  XFlush(dpy)
+}
+fn make_pixmap() !io {
+  if pix != 0 { XFreePixmap(dpy, pix) }
+  pix = XCreatePixmap(dpy, win, i32(win_w), i32(win_h), i32(depth))
+  if pix != 0 { drawable = pix } else { drawable = win }
+}
+
+// ---------------------------------------------------------- actions
+fn probe_base() !io {
+  // Where is tokc.py? Sibling checkout: ../tok-lang/tokc.py
+  // (this IDE lives in its own repo). Also accept running from
+  // inside tok-lang/. An explicit directory argument wins
+  // (handled in main before this is called).
+  if base_len > 0 { ret }
+  probe := readfile("../tok-lang/tokc.py")
+  if len(probe) > 0 {
+    base_len = copy_to(base_buf, "../tok-lang/")
+    ret
+  }
+  probe = readfile("tokc.py")
+  if len(probe) > 0 {
+    base_len = 0
+    ret
+  }
+  base_len = copy_to(base_buf, "../tok-lang/")
+  set_status("tokc.py not found near here - pass tok-lang dir as arg")
+}
+fn build_cmd(run_it:bool) -> i64 {
+  // Shell command into cmd_buf, NUL-terminated for system().
+  n := append_to(cmd_buf, 0, "python3 ")
+  n = append_to(cmd_buf, n, sub(base_buf, 0, base_len))
+  n = append_to(cmd_buf, n, "tokc.py /tmp/tok-ide-run.tok --target ")
+  if run_it || !target_riscv {
+    n = append_to(cmd_buf, n, "x86_64 ")
+  } else {
+    n = append_to(cmd_buf, n, "riscv64 ")
+  }
+  if !opt { n = append_to(cmd_buf, n, "--no-opt ") }
+  if run_it {
+    n = append_to(cmd_buf, n, "--elf ")
+    if contains(text, text_len, "extern fn") {
+      n = append_to(cmd_buf, n, "--link X11 ")
+    }
+    n = append_to(cmd_buf, n,
+      "-o /tmp/tok-ide-run.elf > /tmp/tok-ide-out.txt 2>&1 && ")
+    n = append_to(cmd_buf, n,
+      "/tmp/tok-ide-run.elf >> /tmp/tok-ide-out.txt 2>&1; ")
+    n = append_to(cmd_buf, n,
+      "echo [exit $?] >> /tmp/tok-ide-out.txt")
+  } else {
+    n = append_to(cmd_buf, n,
+      "-o /tmp/tok-ide.s > /tmp/tok-ide-asm-out.txt 2>&1")
+  }
+  if n < len(cmd_buf) { cmd_buf[n] = 0; n += 1 }
+  ret n
+}
+fn do_run() !io {
+  writefile("/tmp/tok-ide-run.tok", sub(text, 0, text_len))
+  n := build_cmd(true)
+  system(sub(cmd_buf, 0, n))
+  got := readfile("/tmp/tok-ide-out.txt")
+  out_len = copy_to(out_buf, got)
+  out_scroll = 0
+  set_status("ran (x86-64 native)")
+}
+fn do_asm() !io {
+  writefile("/tmp/tok-ide-run.tok", sub(text, 0, text_len))
+  n := build_cmd(false)
+  system(sub(cmd_buf, 0, n))
+  got := readfile("/tmp/tok-ide.s")
+  if len(got) == 0 {
+    got = readfile("/tmp/tok-ide-asm-out.txt")
+  }
+  asm_len = copy_to(asm_buf, got)
+  asm_scroll = 0
+  set_status("assembly generated")
+}
+fn do_open() !io {
+  got := readfile(sub(prompt_buf, 0, prompt_len))
+  if len(got) == 0 {
+    set_status("open failed (missing or empty file)")
+    ret
+  }
+  text_len = copy_to(text, got)
+  cursor = 0
+  scroll_line = 0
+  dirty = false
+  cur_example = 0 - 1
+  path_len = copy_to(path_buf, sub(prompt_buf, 0, prompt_len))
+  set_status("opened")
+}
+fn do_save() !io {
+  if writefile(sub(prompt_buf, 0, prompt_len),
+               sub(text, 0, text_len)) {
+    path_len = copy_to(path_buf, sub(prompt_buf, 0, prompt_len))
+    dirty = false
+    set_status("saved")
+  } else {
+    set_status("save failed")
+  }
+}
+fn start_prompt(mode:i64) {
+  prompt_mode = mode
+  prompt_len = copy_to(prompt_buf, sub(path_buf, 0, path_len))
+}
+
+// ---------------------------------------------------------- input
+// Returns false when the IDE should quit.
+fn handle_key() -> bool !io {
+  put_i64(keysym_buf, 0, 0)
+  n := XLookupString(addr(ev), key_buf, addr(keysym_buf), 0)
+  keysym := get_i64(keysym_buf, 0)
+  state := get_i32(ev, 80)
+  ctrl := state % 8 >= 4
+  if prompt_mode != 0 {
+    if keysym == 0xff1b { prompt_mode = 0; ret true }
+    if keysym == 0xff0d {
+      mode := prompt_mode
+      prompt_mode = 0
+      if mode == 1 { do_open() } else { do_save() }
+      ret true
+    }
+    if keysym == 0xff08 {
+      if prompt_len > 0 { prompt_len -= 1 }
+      ret true
+    }
+    for i in 0..i64(n) {
+      c := key_buf[i]
+      if c >= 32 && c < 127 && prompt_len < len(prompt_buf) {
+        prompt_buf[prompt_len] = c
+        prompt_len += 1
+      }
+    }
+    ret true
+  }
+  if ctrl {
+    if keysym == 113 { ret false }
+    if keysym == 114 { do_run(); ret true }
+    if keysym == 115 { start_prompt(2); ret true }
+    if keysym == 111 { start_prompt(1); ret true }
+    ret true
+  }
+  if keysym == 0xff08 { delete_back(); ret true }
+  if keysym == 0xffff { delete_fwd(); ret true }
+  if keysym == 0xff0d { insert_byte(10); ret true }
+  if keysym == 0xff09 { insert_str("  "); ret true }
+  if keysym == 0xff51 {
+    if cursor > 0 { cursor -= 1 }
+    ret true
+  }
+  if keysym == 0xff53 {
+    if cursor < text_len { cursor += 1 }
+    ret true
+  }
+  if keysym == 0xff52 { move_vertical(0 - 1); ret true }
+  if keysym == 0xff54 { move_vertical(1); ret true }
+  if keysym == 0xff50 { cursor = line_start(cursor); ret true }
+  if keysym == 0xff57 {
+    for cursor < text_len && text[cursor] != 10 { cursor += 1 }
+    ret true
+  }
+  if keysym == 0xff55 {
+    move_vertical(0 - editor_visible())
+    ret true
+  }
+  if keysym == 0xff56 { move_vertical(editor_visible()); ret true }
+  for i in 0..i64(n) {
+    c := key_buf[i]
+    if c >= 32 && c < 127 { insert_byte(c) }
+  }
+  ret true
+}
+fn handle_button(x:i64, y:i64, button:i64) !io {
+  if button == 4 || button == 5 {
+    delta := 3
+    if button == 5 { delta = 0 - 3 }
+    if y >= bottom_y() {
+      if x < editor_x() + editor_w() / 2 {
+        out_scroll -= delta
+        if out_scroll < 0 { out_scroll = 0 }
+      } else {
+        asm_scroll -= delta
+        if asm_scroll < 0 { asm_scroll = 0 }
+      }
+    } else if x >= editor_x() {
+      scroll_line -= delta
+      if scroll_line < 0 { scroll_line = 0 }
+    }
+    ret
+  }
+  if button != 1 { ret }
+  if y < top_h() {
+    for i in 0..6 {
+      if x >= btn_x(i) && x < btn_x(i) + btn_w(i) {
+        if i == 0 { do_run() }
+        if i == 1 { do_asm() }
+        if i == 2 { target_riscv = !target_riscv; do_asm() }
+        if i == 3 { opt = !opt; do_asm() }
+        if i == 4 { start_prompt(1) }
+        if i == 5 { start_prompt(2) }
+      }
+    }
+    ret
+  }
+  if x < sidebar_w() {
+    for i in 0..6 {
+      ey := top_h() + 36 + i * 28
+      if y >= ey - 16 && y < ey + 8 { load_example(i) }
+    }
+    ret
+  }
+  if y < bottom_y() {
+    line := scroll_line + (y - editor_y() - 8) / line_h
+    if line < 0 { line = 0 }
+    col := (x - editor_x() - 44) / char_w
+    if col < 0 { col = 0 }
+    cursor = pos_of_line_col(line, col)
+  }
+}
+
+// ---------------------------------------------------------- screenshot
+fn save_screenshot(path:[]u8) -> bool !io {
+  XSync(dpy, 0)
+  img := XGetImage(dpy, win, 0, 0, i32(win_w), i32(win_h),
+                   0 - 1, 2)
+  if img == 0 { ret false }
+  hdr := alloc(u8, 128)
+  memcpy(addr(hdr), img, 128)
+  data := get_i64(hdr, 16)
+  bpl := get_i32(hdr, 44)
+  bpp := get_i32(hdr, 48)
+  if data == 0 || bpp != 32 {
+    XDestroyImage(img)
+    ret false
+  }
+  pixels := alloc(u8, bpl * win_h)
+  memcpy(addr(pixels), data, bpl * win_h)
+  XDestroyImage(img)
+  ppm := alloc(u8, win_w * win_h * 3 + 64)
+  n := append_to(ppm, 0, "P6\n")
+  n = append_int(ppm, n, win_w)
+  n = append_to(ppm, n, " ")
+  n = append_int(ppm, n, win_h)
+  n = append_to(ppm, n, "\n255\n")
+  for yy in 0..win_h {
+    for xx in 0..win_w {
+      off := yy * bpl + xx * 4
+      ppm[n] = pixels[off + 2]
+      ppm[n + 1] = pixels[off + 1]
+      ppm[n + 2] = pixels[off]
+      n += 3
+    }
+  }
+  ret writefile(path, sub(ppm, 0, n))
+}
+
+// ---------------------------------------------------------- selftest
+fails := 0
+fn check(name:[]u8, ok:bool) !io {
+  if ok {
+    print("PASS ")
+  } else {
+    print("FAIL ")
+    fails += 1
+  }
+  print(name)
+  print("\n")
+}
+fn selftest() -> i64 !io {
+  base_len = copy_to(base_buf, "../tok-lang/")
+  simple := "fn main() !io { print(1) }"
+  check("token-count-simple",
+        count_tokens(simple, len(simple)) == 12)
+  src := "// hi\nfn f() { ret \"x\" } // done"
+  check("token-count-comments-strings",
+        count_tokens(src, len(src)) == 8)
+  src2 := "a := b->c .. d == e"
+  check("token-count-two-char-ops",
+        count_tokens(src2, len(src2)) == 9)
+  check("hello-tokens",
+        count_tokens(example_src(0), len(example_src(0))) > 10)
+  for i in 0..6 {
+    check("example-has-main",
+          contains(example_src(i), len(example_src(i)), "fn main"))
+  }
+  scan_run("fn", 0, 2)
+  check("highlight-keyword", run_kind == 1 && run_len == 2)
+  scan_run("i64", 0, 3)
+  check("highlight-type", run_kind == 5 && run_len == 3)
+  scan_run("print", 0, 5)
+  check("highlight-builtin", run_kind == 5)
+  scan_run("\"hi\" x", 0, 6)
+  check("highlight-string", run_kind == 2 && run_len == 4)
+  scan_run("// note", 0, 7)
+  check("highlight-comment", run_kind == 4 && run_len == 7)
+  scan_run("42", 0, 2)
+  check("highlight-number", run_kind == 3)
+  // editor ops on a scratch document
+  text_len = copy_to(text, "ab\ncd\n")
+  cursor = 2
+  insert_byte('X')
+  check("editor-insert",
+        buf_eq(text, text_len, "abX\ncd\n") && cursor == 3)
+  delete_back()
+  check("editor-delete-back",
+        buf_eq(text, text_len, "ab\ncd\n") && cursor == 2)
+  cursor = 4
+  check("editor-line-col", line_of(cursor) == 1 && col_of(cursor) == 1)
+  move_vertical(0 - 1)
+  check("editor-move-up", cursor == 1)
+  cursor = pos_of_line_col(1, 99)
+  check("editor-clamp-col", cursor == 5)
+  // command building
+  load_example(1)
+  n := build_cmd(true)
+  check("run-command",
+        contains(cmd_buf, n, "tokc.py") &&
+        contains(cmd_buf, n, "--target x86_64") &&
+        contains(cmd_buf, n, "--elf"))
+  target_riscv = true
+  n = build_cmd(false)
+  check("asm-command-riscv",
+        contains(cmd_buf, n, "--target riscv64"))
+  target_riscv = false
+  check("fib-tokens-positive",
+        count_tokens(text, text_len) > 30)
+  if fails == 0 {
+    print("selftest: all passed\n")
+    ret 0
+  }
+  print("selftest: FAILURES\n")
+  ret 1
+}
+
+// ---------------------------------------------------------- main
+fn main() -> i64 !io {
+  demo := false
+  shot := ""
+  i := 1
+  for i < nargs() {
+    a := arg(i)
+    if slice_eq(a, "--selftest") { ret selftest() }
+    else if slice_eq(a, "--demo") { demo = true }
+    else if slice_eq(a, "--screenshot") {
+      i += 1
+      if i < nargs() { shot = arg(i) }
+      demo = true
+    } else if len(a) > 0 && a[0] != '-' {
+      base_len = append_to(base_buf, 0, a)
+      if base_len == 0 || base_buf[base_len - 1] != '/' {
+        base_len = append_to(base_buf, base_len, "/")
+      }
+    }
+    i += 1
+  }
+  probe_base()
+  load_example(0)
+  dpy = XOpenDisplay(0)
+  if dpy == 0 {
+    eprint("tok-ide: cannot open display (is DISPLAY set? ")
+    eprint("on Wayland, XWayland provides it)\n")
+    ret 1
+  }
+  screen := XDefaultScreen(dpy)
+  depth = i64(XDefaultDepth(dpy, screen))
+  root := XDefaultRootWindow(dpy)
+  win = XCreateSimpleWindow(dpy, root, 0, 0, i32(win_w),
+                            i32(win_h), 0, 0, C_BG)
+  XStoreName(dpy, win, "Tok IDE\0")
+  // KeyPress | ButtonPress | Exposure | StructureNotify
+  XSelectInput(dpy, win, 1 + 4 + 32768 + 131072)
+  wm_delete = XInternAtom(dpy, addr("WM_DELETE_WINDOW\0"), 0)
+  put_i64(atom_buf, 0, wm_delete)
+  XSetWMProtocols(dpy, win, addr(atom_buf), 1)
+  gc = XCreateGC(dpy, win, 0, 0)
+  font := XLoadFont(dpy, "fixed\0")
+  if font != 0 {
+    XSetFont(dpy, gc, font)
+    fs := XQueryFont(dpy, font)
+    if fs != 0 {
+      w := i64(XTextWidth(fs, "M"))
+      if w >= 5 && w <= 12 { char_w = w }
+    }
+  }
+  XMapWindow(dpy, win)
+  make_pixmap()
+  if demo {
+    load_example(1)
+    do_run()
+    do_asm()
+    draw()
+    if len(shot) > 0 {
+      if save_screenshot(shot) {
+        print("screenshot written\n")
+      } else {
+        eprint("tok-ide: screenshot failed\n")
+        XCloseDisplay(dpy)
+        ret 1
+      }
+    }
+    print("demo ok: window drawn, fib ran, assembly generated\n")
+    XCloseDisplay(dpy)
+    ret 0
+  }
+  draw()
+  running := true
+  for running {
+    XNextEvent(dpy, ev)
+    etype := get_i32(ev, 0)
+    if etype == 2 {
+      running = handle_key()
+    } else if etype == 4 {
+      handle_button(get_i32(ev, 64), get_i32(ev, 68),
+                    get_i32(ev, 84))
+    } else if etype == 22 {
+      nw := get_i32(ev, 56)
+      nh := get_i32(ev, 60)
+      if nw > 200 && nh > 200 && (nw != win_w || nh != win_h) {
+        win_w = nw
+        win_h = nh
+        make_pixmap()
+      }
+    } else if etype == 33 {
+      if get_i64(ev, 56) == wm_delete { running = false }
+    }
+    if running { draw() }
+  }
+  XCloseDisplay(dpy)
+  ret 0
+}
