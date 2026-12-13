@@ -10,18 +10,26 @@
 // structs/callbacks Tok does not have yet. See README.md.
 //
 // Layout (Pluto colours, less is better, no menu bar/hamburger):
-//   top bar    title, Run / Asm / target / opt / Open / Save,
-//              token counter
+//   top bar    title, Run / Asm / target / opt / Open / Save /
+//              AI, token counter
 //   left rail  the six examples
 //   centre     editor with syntax highlighting + line numbers
 //   bottom     Output pane | Assembly pane
+//   right      AI panel (Ctrl+I / AI button): Ask, Generate,
+//              Explain file, Fix error, Explain assembly.
+//              Bring-your-own key (Anthropic / OpenAI-compatible)
+//              or local Ollama, via a curl subprocess. No key =
+//              the panel explains setup and the IDE still works.
 //   status     file, cursor, message (Open/Save prompt lives here)
 //
 // Keys: typing, arrows/Home/End/PgUp/PgDn, Tab = two spaces,
-// Ctrl+R run, Ctrl+S save, Ctrl+O open, Ctrl+Q quit.
+// Ctrl+R run, Ctrl+S save, Ctrl+O open, Ctrl+I AI, Esc closes
+// the AI panel, Ctrl+Q quit.
 // Mouse: click examples/buttons/editor, wheel scrolls panes.
 // Headless: --selftest (logic checks, no display), --demo
-// (open, load fib, run, assemble, draw, exit), --screenshot f.ppm.
+// (open, load fib, run, assemble, draw, exit), --demo-ai (demo
+// with the AI panel open in its no-key state), --screenshot
+// f.ppm, --ai-test [prompt] (one AI request, print reply).
 
 // ---------------------------------------------------------- Xlib
 extern fn XOpenDisplay(name:i64) -> i64 !io
@@ -108,7 +116,7 @@ asm_scroll := 0
 path_buf := alloc(u8, 512)
 path_len := 0
 prompt_mode := 0          // 0 none, 1 open, 2 save
-prompt_buf := alloc(u8, 512)
+prompt_buf := alloc(u8, 4096)
 prompt_len := 0
 prompt_cursor := 0
 path_known := false       // path_buf is a real file, not an example
@@ -134,6 +142,48 @@ target_riscv := false
 opt := true
 run_len := 0              // scan_run results (no structs yet)
 run_kind := 0
+
+// ---------------------------------------------------------- AI state
+// All buffers preallocated once: drawing the panel allocates
+// nothing, and request/response file reads are arena
+// mark/reset, same discipline as the rest of the IDE.
+// Provider: 0 none, 1 anthropic, 2 openai, 3 ollama.
+ai_open := false
+ai_provider := 0
+ai_provider_buf := alloc(u8, 64)
+ai_provider_len := 0
+ai_key_buf := alloc(u8, 512)
+ai_key_len := 0
+ai_model_buf := alloc(u8, 128)
+ai_model_len := 0
+ai_url_buf := alloc(u8, 512)
+ai_url_len := 0
+ai_env_buf := alloc(u8, 1024)
+ai_path_buf := alloc(u8, 512)
+ai_text_buf := alloc(u8, 131072)
+ai_text_len := 0
+ai_scroll := 0
+ai_preview_buf := alloc(u8, 65536)
+ai_preview_len := 0
+ai_user_buf := alloc(u8, 131072)
+ai_user_len := 0
+ai_req_buf := alloc(u8, 262144)
+ai_req_len := 0
+ai_resp_buf := alloc(u8, 262144)
+ai_resp_len := 0
+ai_cfgfile_buf := alloc(u8, 4096)
+ai_last_q_buf := alloc(u8, 8192)
+ai_last_q_len := 0
+ai_last_a_buf := alloc(u8, 32768)
+ai_last_a_len := 0
+ai_last_run_buf := alloc(u8, 16384)
+ai_last_run_len := 0
+ai_has_run := false
+ai_action := 0            // 0 ask 1 generate 2 explain 3 fix 4 asm
+ai_include_last := false
+ai_extract_ok := false
+ai_last_ok := false
+json_end := 0
 
 // ---------------------------------------------------------- bytes
 fn copy_to(dst:[]u8, src:[]u8) -> i64 {
@@ -482,7 +532,7 @@ fn rail_highlight_y(i:i64) -> i64 {
 }
 fn editor_x() -> i64 { ret sidebar_w() }
 fn editor_y() -> i64 { ret top_h() }
-fn editor_w() -> i64 { ret win_w - sidebar_w() }
+fn editor_w() -> i64 { ret win_w - sidebar_w() - ai_panel_w() }
 fn editor_h() -> i64 {
   ret (win_h - top_h() - status_h()) * 58 / 100
 }
@@ -493,7 +543,8 @@ fn editor_visible() -> i64 {
   if v < 1 { ret 1 }
   ret v
 }
-// Top-bar buttons: 0 Run, 1 Asm, 2 target, 3 opt, 4 Open, 5 Save.
+// Top-bar buttons: 0 Run, 1 Asm, 2 target, 3 opt, 4 Open,
+// 5 Save, 6 AI.
 fn btn_x(i:i64) -> i64 {
   x := sidebar_w() + 12
   for j in 0..i { x += btn_w(j) + 8 }
@@ -519,7 +570,8 @@ fn btn_label(i:i64) -> []u8 {
     ret "no-opt"
   }
   if i == 4 { ret "Open" }
-  ret "Save"
+  if i == 5 { ret "Save" }
+  ret "AI"
 }
 
 // ---------------------------------------------------------- drawing
@@ -606,11 +658,12 @@ fn draw() !io {
   title_y := 8 + (top_h() - 16 + font_ascent - font_descent) / 2
   draw_str(14, title_y, "Tok IDE", C_WHITE)
   draw_str(14 + 7 * char_w, title_y, " in tok", C_SECOND)
-  for i in 0..6 {
+  for i in 0..7 {
     bx := btn_x(i)
     bw := btn_w(i)
     bg := C_HOVER
     if i == 0 { bg = C_ACCENT }
+    if i == 6 && ai_open { bg = C_ACCENT }
     fill(bx, 8, bw, top_h() - 16, bg)
     label := btn_label(i)
     lx := bx + (bw - len(label) * char_w) / 2
@@ -618,7 +671,7 @@ fn draw() !io {
   }
   tokens := count_tokens(text, text_len)
   tx := win_w - 190
-  if tx > btn_x(5) + btn_w(5) + 16 {
+  if tx > btn_x(6) + btn_w(6) + 16 {
     draw_str(tx, title_y, "tokens ", C_SECOND)
     draw_int(tx + 7 * char_w, title_y, tokens, C_WHITE)
   }
@@ -638,6 +691,7 @@ fn draw() !io {
   draw_str(14, keys_y, "Ctrl+R run", C_MUTED)
   draw_str(14, keys_y + line_h, "Ctrl+S save", C_MUTED)
   draw_str(14, keys_y + 2 * line_h, "Ctrl+O open", C_MUTED)
+  draw_str(14, keys_y + 3 * line_h, "Ctrl+I ai", C_MUTED)
   // editor pane
   ex := editor_x()
   ey := editor_y()
@@ -689,6 +743,7 @@ fn draw() !io {
   pane_h = bh - 1
   pane_scroll = asm_scroll
   draw_plain_pane(asm_title, sub(asm_buf, 0, asm_len), true)
+  if ai_open { draw_ai_panel() }
   // status bar (the Open/Save dialog overlays the centre)
   sy := win_h - status_h()
   fill(0, sy, win_w, status_h(), C_HOVER)
@@ -734,14 +789,21 @@ fn draw_prompt_dialog() !io {
   fill(x, y, w, h, C_BG)
   title := "Open file"
   if prompt_mode == 2 { title = "Save file" }
+  if prompt_mode == 3 { title = "Ask AI" }
+  if prompt_mode == 4 { title = "Generate Tok code" }
   draw_str(x + 20, y + 14 + font_ascent, title, C_WHITE)
   fy := y + 28 + line_h
   fill(x + 20, fy, w - 40, line_h + 12, C_HOVER)
   text_y := fy + (line_h + 12 + font_ascent - font_descent) / 2
   if prompt_len == 0 {
-    draw_str(x + 28, text_y,
-             "type a path, e.g. ~/my.tok or /tmp/my.tok",
-             C_MUTED)
+    hint := "type a path, e.g. ~/my.tok or /tmp/my.tok"
+    if prompt_mode == 3 {
+      hint = "ask about Tok or the current file"
+    }
+    if prompt_mode == 4 {
+      hint = "describe the code, e.g. sieve of Eratosthenes"
+    }
+    draw_str(x + 28, text_y, hint, C_MUTED)
   } else {
     // show the tail if the path is wider than the field
     max_chars := (w - 56) / char_w
@@ -757,13 +819,20 @@ fn draw_prompt_dialog() !io {
   hint_y := fy + line_h + 12 + line_h
   draw_str(x + 20, hint_y,
            "Enter confirm   Esc cancel   Ctrl+A clear", C_SECOND)
-  draw_str(x + 20, hint_y + line_h,
-           "Relative = folder IDE started in; ~ = home.",
-           C_MUTED)
+  sub_hint := "Relative = folder IDE started in; ~ = home."
+  if prompt_mode == 3 {
+    sub_hint = "Current file is sent as context. Blocking call."
+  }
+  if prompt_mode == 4 {
+    sub_hint = "Preview first: Insert or Replace, never silent."
+  }
+  draw_str(x + 20, hint_y + line_h, sub_hint, C_MUTED)
   by := dlg_btn_y()
   fill(dlg_confirm_x(), by, 100, line_h + 12, C_ACCENT)
   confirm := "Open"
   if prompt_mode == 2 { confirm = "Save" }
+  if prompt_mode == 3 { confirm = "Ask" }
+  if prompt_mode == 4 { confirm = "Generate" }
   draw_str(dlg_confirm_x() +
            (100 - len(confirm) * char_w) / 2,
            by + (line_h + 12 + font_ascent - font_descent) / 2,
@@ -842,6 +911,9 @@ fn do_run() !io {
   out_len = copy_to(out_buf, got)
   arena_reset(mark)
   out_scroll = 0
+  ai_last_run_len = copy_to(ai_last_run_buf,
+                            sub(out_buf, 0, out_len))
+  ai_has_run = true
   set_status("ran (x86-64 native)")
 }
 fn do_asm() !io {
@@ -940,7 +1012,7 @@ fn start_prompt(mode:i64) {
   // Prefill only a real file path. An example name like
   // hello.tok prefilled silently saved/opened the wrong
   // thing and looked like the buttons did nothing.
-  if path_known {
+  if mode <= 2 && path_known {
     prompt_len = copy_to(prompt_buf, sub(path_buf, 0, path_len))
   } else {
     prompt_len = 0
@@ -950,7 +1022,13 @@ fn start_prompt(mode:i64) {
 fn confirm_prompt() !io {
   mode := prompt_mode
   prompt_mode = 0
-  if mode == 1 { do_open() } else { do_save() }
+  if mode == 1 { do_open() }
+  else if mode == 2 { do_save() }
+  else if mode == 3 {
+    ai_do_action(0, sub(prompt_buf, 0, prompt_len))
+  } else if mode == 4 {
+    ai_do_action(1, sub(prompt_buf, 0, prompt_len))
+  }
 }
 // One prompt key. Split out of handle_key so --selftest can
 // drive it headless. c is the typed byte (0 if none).
@@ -1026,12 +1104,14 @@ fn handle_key() -> bool !io {
     ret true
   }
   if ctrl {
+    if keysym == 105 { ai_toggle(); ret true }
     if keysym == 113 { ret false }
     if keysym == 114 { do_run(); ret true }
     if keysym == 115 { start_prompt(2); ret true }
     if keysym == 111 { start_prompt(1); ret true }
     ret true
   }
+  if keysym == 0xff1b && ai_open { ai_open = false; ret true }
   if keysym == 0xff08 { delete_back(); ret true }
   if keysym == 0xffff { delete_fwd(); ret true }
   if keysym == 0xff0d { insert_byte(10); ret true }
@@ -1066,7 +1146,10 @@ fn handle_button(x:i64, y:i64, button:i64) !io {
   if button == 4 || button == 5 {
     delta := 3
     if button == 5 { delta = 0 - 3 }
-    if y >= bottom_y() {
+    if ai_open && x >= ai_panel_x() && y >= top_h() {
+      ai_scroll -= delta
+      if ai_scroll < 0 { ai_scroll = 0 }
+    } else if y >= bottom_y() {
       if x < editor_x() + editor_w() / 2 {
         out_scroll -= delta
         if out_scroll < 0 { out_scroll = 0 }
@@ -1098,7 +1181,7 @@ fn handle_button(x:i64, y:i64, button:i64) !io {
     if y >= top_h() { ret }
   }
   if y < top_h() {
-    for i in 0..6 {
+    for i in 0..7 {
       if x >= btn_x(i) && x < btn_x(i) + btn_w(i) {
         if i == 0 { do_run() }
         if i == 1 { do_asm() }
@@ -1106,8 +1189,13 @@ fn handle_button(x:i64, y:i64, button:i64) !io {
         if i == 3 { opt = !opt; do_asm() }
         if i == 4 { start_prompt(1) }
         if i == 5 { start_prompt(2) }
+        if i == 6 { ai_toggle() }
       }
     }
+    ret
+  }
+  if ai_open && x >= ai_panel_x() {
+    ai_handle_click(x, y)
     ret
   }
   if x < sidebar_w() {
@@ -1166,6 +1254,842 @@ fn save_screenshot(path:[]u8) -> bool !io {
   ok := writefile(path, sub(ppm, 0, n))
   arena_reset(mark)
   ret ok
+}
+
+// ---------------------------------------------------------- AI panel
+// Bring-your-own key (Anthropic Claude, OpenAI-compatible) or
+// local Ollama. Config: env TOK_AI_PROVIDER / TOK_AI_KEY /
+// TOK_AI_MODEL / TOK_AI_URL wins over ~/.config/tok-ide/ai.conf
+// (key=value lines: provider, key, model, url). Keys are never
+// written into this repo or the request body. Transport is a
+// curl subprocess (curl must be installed): the JSON body goes
+// to a /tmp file, the key goes in a curl config file created
+// mode 600 and deleted after the call, so the key is not in
+// the process list. The call BLOCKS the IDE (status drawn
+// first) with a 60s curl timeout -- no threads in Tok yet.
+
+// Condensed from tok-lang/book/Tok-for-AI.md (implemented
+// subset only). Keep in sync when the language grows.
+fn ai_system_prompt() -> []u8 {
+  ret "You are the AI panel inside the Tok IDE. Tok is a small systems language: few tokens, one way to do each thing, no implicit conversions, effects in signatures, compiles to RISC-V and x86-64 assembly. Answer with code in the IMPLEMENTED subset only.\nTypes: i64 i32 u8 bool, slices []T (T scalar), void by omitting -> Type. No floats, structs, enums, match, ptr, nested slices, modules, shifts/bitwise (use * / % by powers of two), ++/--, ternary, macros, closures, methods, string interpolation, const, type annotations on declarations (x:i64 := 1 is an error).\nSyntax: fn name(a:i64, b:[]u8) -> i64 !io { ... } (!io only if it does IO; pure fns omit it). Declare x := expr, assign x = expr, compound += -= *=. ret expr (bare ret only before } or ;). if cond { } else if cond { } else { } - braces always. Loops: for i in 0..n { } (end exclusive), for x in xs { }, for cond { } (while). break/continue. Comments // only. Statements need no terminator; adjacency can continue an expression onto the next line, use ; when in doubt.\nNo implicit conversions: binary operands and assignments must match types exactly; convert with i64(x) i32(x) u8(x). Integer literals adapt to context if they fit. Char literals are u8 ('a' prints 97). Strings are []u8, not NUL-terminated; escapes only \\n \\t \\r \\0 \\\\ \\\" \\'. Arithmetic wraps; / truncates toward zero; % takes dividend sign. && || short-circuit and need bool. Indexing is bounds-checked and needs an i64 index. Max 6 argument registers on x86-64: keep Tok functions to 6 slots (a slice is 2 slots).\nBuiltins: print(x) eprint(x) len(xs) alloc(T,n) sub(xs,a,b) addr(xs) readfile(path)->[]u8 (empty on failure) writefile(path,data)->bool nargs() arg(i) exit(n) arena_mark() arena_reset(mark). Memory is one bump arena: alloc never frees; for repeated reads use mark := arena_mark(), read, copy out, arena_reset(mark). Array literals [1, 2, 3] allocate in the arena. No stdin builtin. extern fn name(a:i64) -> i32 !io declares a C function (pointers are i64, slice params cross as ptr+len, no callbacks).\nStyle: short, plain, working code. When asked for code, return ONE ```tok fenced block with a complete program (fn main() !io if it prints) and at most a sentence or two outside it. When fixing, return the complete corrected file in one ```tok block. Never invent syntax outside this subset."
+}
+
+fn ai_provider_name() -> []u8 {
+  if ai_provider == 1 { ret "anthropic" }
+  if ai_provider == 2 { ret "openai" }
+  if ai_provider == 3 { ret "ollama" }
+  ret "none"
+}
+fn ai_effective_model() -> []u8 {
+  if ai_model_len > 0 { ret sub(ai_model_buf, 0, ai_model_len) }
+  if ai_provider == 1 { ret "claude-3-5-sonnet-latest" }
+  if ai_provider == 2 { ret "gpt-4o-mini" }
+  ret "llama3.1"
+}
+fn ai_effective_url() -> []u8 {
+  if ai_url_len > 0 { ret sub(ai_url_buf, 0, ai_url_len) }
+  if ai_provider == 1 {
+    ret "https://api.anthropic.com/v1/messages"
+  }
+  if ai_provider == 2 {
+    ret "https://api.openai.com/v1/chat/completions"
+  }
+  ret "http://localhost:11434/api/chat"
+}
+fn ai_configured() -> bool {
+  if ai_provider == 3 { ret true }
+  if ai_provider == 1 || ai_provider == 2 {
+    ret ai_key_len > 0
+  }
+  ret false
+}
+fn set_ai_text(msg:[]u8) {
+  ai_text_len = copy_to(ai_text_buf, msg)
+  ai_scroll = 0
+}
+fn ai_setup_text() {
+  set_ai_text("AI is not set up yet. The IDE works fully without it.\n\nPick one provider, then restart the IDE (or set env before launching):\n\n1. Anthropic Claude (your key)\n   TOK_AI_PROVIDER=anthropic\n   TOK_AI_KEY=sk-ant-...\n\n2. OpenAI-compatible (your key)\n   TOK_AI_PROVIDER=openai\n   TOK_AI_KEY=sk-...\n   TOK_AI_URL=https://.../v1/chat/completions (optional)\n\n3. Local Ollama (no key, nothing leaves this machine)\n   TOK_AI_PROVIDER=ollama\n   TOK_AI_MODEL=llama3.1 (optional)\n\nOptional: TOK_AI_MODEL overrides the model for any provider.\n\nOr put the same settings in ~/.config/tok-ide/ai.conf:\n   provider=ollama\n   model=llama3.1\nEnv vars win over the file. Never commit a key.\n\nNeeds curl installed. Calls block the IDE for up to 60s.\nYour code is sent to the provider you chose (Ollama: local only).")
+}
+fn ai_help_text() {
+  ai_text_len = append_to(ai_text_buf, 0, "AI ready: ")
+  ai_text_len = append_to(ai_text_buf, ai_text_len,
+                          ai_provider_name())
+  ai_text_len = append_to(ai_text_buf, ai_text_len, " / ")
+  ai_text_len = append_to(ai_text_buf, ai_text_len,
+                          ai_effective_model())
+  ai_text_len = append_to(ai_text_buf, ai_text_len,
+    "\n\nAsk - question, current file sent as context; the last exchange is kept as context.\nGenerate - describe code, preview it, Insert at cursor or Replace.\nExplain - explain the current file.\nFix error - send code + last Run output, preview the fix, Accept (Replace) or Dismiss. Nothing is overwritten silently.\nExplain asm - explain the assembly pane.\n\nCalls block the IDE (curl, 60s cap). Esc or Ctrl+I closes.")
+  ai_scroll = 0
+}
+fn ai_toggle() {
+  ai_open = !ai_open
+  if ai_open && ai_text_len == 0 {
+    if ai_configured() { ai_help_text() } else { ai_setup_text() }
+  }
+}
+
+// ----- config -----
+fn set_ai_field(kind:i64, val:[]u8) {
+  if kind == 0 {
+    ai_provider_len = copy_to(ai_provider_buf, val)
+    ai_provider = 0
+    if slice_eq(val, "anthropic") { ai_provider = 1 }
+    if slice_eq(val, "openai") { ai_provider = 2 }
+    if slice_eq(val, "ollama") { ai_provider = 3 }
+  }
+  if kind == 1 { ai_key_len = copy_to(ai_key_buf, val) }
+  if kind == 2 { ai_model_len = copy_to(ai_model_buf, val) }
+  if kind == 3 { ai_url_len = copy_to(ai_url_buf, val) }
+}
+// Parse key=value lines (provider/key/model/url, or the
+// TOK_AI_* spellings). # comments and blank lines ignored,
+// surrounding quotes on the value stripped.
+fn parse_ai_config(buf:[]u8, n:i64) {
+  i := 0
+  for i < n {
+    start := i
+    for i < n && buf[i] != 10 { i += 1 }
+    s := start
+    e := i
+    i += 1
+    for s < e && (buf[s] == ' ' || buf[s] == 9) { s += 1 }
+    for e > s && (buf[e - 1] == ' ' || buf[e - 1] == 9 ||
+                  buf[e - 1] == 13) { e -= 1 }
+    if s >= e || buf[s] == '#' { continue }
+    eq := s
+    for eq < e && buf[eq] != '=' { eq += 1 }
+    if eq >= e { continue }
+    ke := eq
+    for ke > s && buf[ke - 1] == ' ' { ke -= 1 }
+    vs := eq + 1
+    for vs < e && buf[vs] == ' ' { vs += 1 }
+    if vs + 1 < e && buf[vs] == 34 && buf[e - 1] == 34 {
+      vs += 1
+      e -= 1
+    }
+    k := sub(buf, s, ke)
+    v := sub(buf, vs, e)
+    if slice_eq(k, "provider") ||
+       slice_eq(k, "TOK_AI_PROVIDER") { set_ai_field(0, v) }
+    else if slice_eq(k, "key") || slice_eq(k, "api_key") ||
+       slice_eq(k, "TOK_AI_KEY") { set_ai_field(1, v) }
+    else if slice_eq(k, "model") ||
+       slice_eq(k, "TOK_AI_MODEL") { set_ai_field(2, v) }
+    else if slice_eq(k, "url") ||
+       slice_eq(k, "TOK_AI_URL") { set_ai_field(3, v) }
+  }
+}
+fn copy_cstr(dst:[]u8, ptr:i64) -> i64 {
+  n := 0
+  for ptr != 0 && n < len(dst) {
+    one := sub(dst, n, n + 1)
+    memcpy(addr(one), ptr + n, 1)
+    if dst[n] == 0 { break }
+    n += 1
+  }
+  ret n
+}
+fn apply_ai_env(kind:i64, name:[]u8) !io {
+  ptr := getenv(name)
+  if ptr == 0 { ret }
+  n := copy_cstr(ai_env_buf, ptr)
+  if n > 0 { set_ai_field(kind, sub(ai_env_buf, 0, n)) }
+}
+fn load_ai_config() !io {
+  ai_provider = 0
+  ai_provider_len = 0
+  ai_key_len = 0
+  ai_model_len = 0
+  ai_url_len = 0
+  home := getenv("HOME\0")
+  if home != 0 {
+    hn := copy_cstr(ai_path_buf, home)
+    pn := append_to(ai_path_buf, hn,
+                    "/.config/tok-ide/ai.conf")
+    mark := arena_mark()
+    got := readfile(sub(ai_path_buf, 0, pn))
+    if len(got) > 0 { parse_ai_config(got, len(got)) }
+    arena_reset(mark)
+  }
+  apply_ai_env(0, "TOK_AI_PROVIDER\0")
+  apply_ai_env(1, "TOK_AI_KEY\0")
+  apply_ai_env(2, "TOK_AI_MODEL\0")
+  apply_ai_env(3, "TOK_AI_URL\0")
+}
+
+// ----- JSON out -----
+fn append_hex2(dst:[]u8, at:i64, v:i64) -> i64 {
+  digits := "0123456789abcdef"
+  n := at
+  if n < len(dst) { dst[n] = digits[v / 16]; n += 1 }
+  if n < len(dst) { dst[n] = digits[v % 16]; n += 1 }
+  ret n
+}
+fn json_escape_to(dst:[]u8, at:i64, src:[]u8) -> i64 {
+  n := at
+  for i in 0..len(src) {
+    c := src[i]
+    if c == 34 { n = append_to(dst, n, "\\\"") }
+    else if c == 92 { n = append_to(dst, n, "\\\\") }
+    else if c == 10 { n = append_to(dst, n, "\\n") }
+    else if c == 13 { n = append_to(dst, n, "\\r") }
+    else if c == 9 { n = append_to(dst, n, "\\t") }
+    else if c == 8 { n = append_to(dst, n, "\\b") }
+    else if c == 12 { n = append_to(dst, n, "\\f") }
+    else if c < 32 {
+      n = append_to(dst, n, "\\u00")
+      n = append_hex2(dst, n, i64(c))
+    } else if n < len(dst) {
+      dst[n] = c
+      n += 1
+    }
+  }
+  ret n
+}
+fn append_msg(at:i64, role:[]u8, body:[]u8) -> i64 {
+  n := append_to(ai_req_buf, at, "{\"role\":\"")
+  n = append_to(ai_req_buf, n, role)
+  n = append_to(ai_req_buf, n, "\",\"content\":\"")
+  n = json_escape_to(ai_req_buf, n, body)
+  n = append_to(ai_req_buf, n, "\"}")
+  ret n
+}
+// Build the request body in ai_req_buf from ai_user_buf.
+// The API key is deliberately NOT in here (header only).
+fn build_ai_request() {
+  n := append_to(ai_req_buf, 0, "{\"model\":\"")
+  n = json_escape_to(ai_req_buf, n, ai_effective_model())
+  if ai_provider == 1 {
+    n = append_to(ai_req_buf, n,
+                  "\",\"max_tokens\":2048,\"system\":\"")
+    n = json_escape_to(ai_req_buf, n, ai_system_prompt())
+    n = append_to(ai_req_buf, n, "\",\"messages\":[")
+  } else {
+    if ai_provider == 3 {
+      n = append_to(ai_req_buf, n, "\",\"stream\":false")
+    } else {
+      n = append_to(ai_req_buf, n, "\"")
+    }
+    n = append_to(ai_req_buf, n, ",\"messages\":[")
+    n = append_msg(n, "system", ai_system_prompt())
+    n = append_to(ai_req_buf, n, ",")
+  }
+  if ai_include_last && ai_last_q_len > 0 &&
+     ai_last_a_len > 0 {
+    n = append_msg(n, "user",
+                   sub(ai_last_q_buf, 0, ai_last_q_len))
+    n = append_to(ai_req_buf, n, ",")
+    n = append_msg(n, "assistant",
+                   sub(ai_last_a_buf, 0, ai_last_a_len))
+    n = append_to(ai_req_buf, n, ",")
+  }
+  n = append_msg(n, "user",
+                 sub(ai_user_buf, 0, ai_user_len))
+  n = append_to(ai_req_buf, n, "]}")
+  ai_req_len = n
+}
+// Escape for a double-quoted curl config value; control
+// characters (incl. newlines) are dropped so a key/URL can
+// never inject extra curl config lines.
+fn append_cfg_escaped(dst:[]u8, at:i64, src:[]u8) -> i64 {
+  n := at
+  for i in 0..len(src) {
+    c := src[i]
+    if c == 34 || c == 92 {
+      if n < len(dst) { dst[n] = 92; n += 1 }
+      if n < len(dst) { dst[n] = c; n += 1 }
+    } else if c >= 32 && n < len(dst) {
+      dst[n] = c
+      n += 1
+    }
+  }
+  ret n
+}
+fn build_curl_config() -> i64 {
+  n := append_to(ai_cfgfile_buf, 0, "url = \"")
+  n = append_cfg_escaped(ai_cfgfile_buf, n, ai_effective_url())
+  n = append_to(ai_cfgfile_buf, n, "\"\nrequest = \"POST\"\n")
+  n = append_to(ai_cfgfile_buf, n,
+    "header = \"Content-Type: application/json\"\n")
+  if ai_provider == 1 {
+    n = append_to(ai_cfgfile_buf, n, "header = \"x-api-key: ")
+    n = append_cfg_escaped(ai_cfgfile_buf, n,
+                           sub(ai_key_buf, 0, ai_key_len))
+    n = append_to(ai_cfgfile_buf, n, "\"\n")
+    n = append_to(ai_cfgfile_buf, n,
+      "header = \"anthropic-version: 2023-06-01\"\n")
+  }
+  if ai_provider == 2 ||
+     (ai_provider == 3 && ai_key_len > 0) {
+    n = append_to(ai_cfgfile_buf, n,
+                  "header = \"Authorization: Bearer ")
+    n = append_cfg_escaped(ai_cfgfile_buf, n,
+                           sub(ai_key_buf, 0, ai_key_len))
+    n = append_to(ai_cfgfile_buf, n, "\"\n")
+  }
+  n = append_to(ai_cfgfile_buf, n,
+    "data-binary = \"@/tmp/tok-ide-ai-req.json\"\n")
+  ret n
+}
+
+// ----- JSON in -----
+// Parse state in globals: a slice parameter costs 2 of the 6
+// argument slots, so source/destination travel via these.
+json_src := alloc(u8, 1)
+json_src_len := 0
+json_dst := alloc(u8, 1)
+fn find_sub(buf:[]u8, n:i64, needle:[]u8, from:i64) -> i64 {
+  if len(needle) == 0 || len(needle) > n { ret 0 - 1 }
+  i := from
+  for i + len(needle) <= n {
+    ok := true
+    for j in 0..len(needle) {
+      if buf[i + j] != needle[j] { ok = false }
+    }
+    if ok { ret i }
+    i += 1
+  }
+  ret 0 - 1
+}
+fn hex_val(c:u8) -> i64 {
+  if c >= '0' && c <= '9' { ret i64(c) - 48 }
+  if c >= 'a' && c <= 'f' { ret i64(c) - 87 }
+  if c >= 'A' && c <= 'F' { ret i64(c) - 55 }
+  ret 0 - 1
+}
+fn parse_hex4(buf:[]u8, n:i64, at:i64) -> i64 {
+  if at + 4 > n { ret 0 - 1 }
+  v := 0
+  for i in 0..4 {
+    h := hex_val(buf[at + i])
+    if h < 0 { ret 0 - 1 }
+    v = v * 16 + h
+  }
+  ret v
+}
+fn append_utf8(dst:[]u8, at:i64, cp:i64) -> i64 {
+  n := at
+  if cp < 128 {
+    if n < len(dst) { dst[n] = u8(cp); n += 1 }
+  } else if cp < 2048 {
+    if n < len(dst) { dst[n] = u8(192 + cp / 64); n += 1 }
+    if n < len(dst) { dst[n] = u8(128 + cp % 64); n += 1 }
+  } else if cp < 65536 {
+    if n < len(dst) { dst[n] = u8(224 + cp / 4096); n += 1 }
+    if n < len(dst) {
+      dst[n] = u8(128 + (cp / 64) % 64)
+      n += 1
+    }
+    if n < len(dst) { dst[n] = u8(128 + cp % 64); n += 1 }
+  } else {
+    if n < len(dst) { dst[n] = u8(240 + cp / 262144); n += 1 }
+    if n < len(dst) {
+      dst[n] = u8(128 + (cp / 4096) % 64)
+      n += 1
+    }
+    if n < len(dst) {
+      dst[n] = u8(128 + (cp / 64) % 64)
+      n += 1
+    }
+    if n < len(dst) { dst[n] = u8(128 + cp % 64); n += 1 }
+  }
+  ret n
+}
+// Parse a JSON string starting at buf[at] == quote, decoding
+// escapes (incl. \uXXXX with surrogate pairs) into dst at
+// `out`. Sets json_end just past the closing quote.
+fn parse_json_str(at:i64, out:i64) -> i64 {
+  buf := json_src
+  n := json_src_len
+  dst := json_dst
+  o := out
+  i := at + 1
+  for i < n {
+    c := buf[i]
+    if c == 34 {
+      json_end = i + 1
+      ret o
+    }
+    if c == 92 && i + 1 < n {
+      e := buf[i + 1]
+      i += 2
+      if e == 'n' {
+        if o < len(dst) { dst[o] = 10; o += 1 }
+      } else if e == 't' {
+        if o < len(dst) { dst[o] = 9; o += 1 }
+      } else if e == 'r' {
+        if o < len(dst) { dst[o] = 13; o += 1 }
+      } else if e == 'b' {
+        if o < len(dst) { dst[o] = 8; o += 1 }
+      } else if e == 'f' {
+        if o < len(dst) { dst[o] = 12; o += 1 }
+      } else if e == 'u' {
+        cp := parse_hex4(buf, n, i)
+        if cp < 0 { cp = 63 } else { i += 4 }
+        if cp >= 55296 && cp <= 56319 && i + 6 <= n &&
+           buf[i] == 92 && buf[i + 1] == 'u' {
+          lo := parse_hex4(buf, n, i + 2)
+          if lo >= 56320 && lo <= 57343 {
+            cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+            i += 6
+          }
+        }
+        o = append_utf8(dst, o, cp)
+      } else {
+        // \" \\ \/ and anything else: the char itself
+        if o < len(dst) { dst[o] = e; o += 1 }
+      }
+      continue
+    }
+    if o < len(dst) { dst[o] = c; o += 1 }
+    i += 1
+  }
+  json_end = n
+  ret o
+}
+// Find "key" then its string value; parse into dst at out.
+// Returns new out, or -1 if not found / not a string.
+fn extract_field(key:[]u8, from:i64, out:i64) -> i64 {
+  buf := json_src
+  n := json_src_len
+  pos := find_sub(buf, n, key, from)
+  if pos < 0 { ret 0 - 1 }
+  i := pos + len(key)
+  for i < n && buf[i] != ':' { i += 1 }
+  if i >= n { ret 0 - 1 }
+  i += 1
+  for i < n && (buf[i] == ' ' || buf[i] == 9 ||
+                buf[i] == 10 || buf[i] == 13) { i += 1 }
+  if i >= n || buf[i] != 34 { ret 0 - 1 }
+  ret parse_json_str(i, out)
+}
+// Extract reply text for the provider shape into dst.
+// Sets ai_extract_ok. Error shapes are only consulted when
+// no success field was found, so a reply that merely
+// mentions "error" is not mistaken for a failure.
+fn ai_extract(buf:[]u8, n:i64, provider:i64, dst:[]u8) -> i64 {
+  ai_extract_ok = false
+  json_src = buf
+  json_src_len = n
+  json_dst = dst
+  if provider == 1 {
+    // Anthropic: concatenate every content text block.
+    out := 0
+    from := 0
+    for from < n {
+      pos := find_sub(buf, n, "\"text\"", from)
+      if pos < 0 { break }
+      i := pos + 6
+      for i < n && buf[i] != ':' { i += 1 }
+      if i >= n { break }
+      i += 1
+      for i < n && buf[i] == ' ' { i += 1 }
+      if i < n && buf[i] == 34 {
+        out = parse_json_str(i, out)
+        from = json_end
+      } else {
+        from = pos + 6
+      }
+    }
+    if out > 0 { ai_extract_ok = true; ret out }
+  } else {
+    out := extract_field("\"content\"", 0, 0)
+    if out > 0 { ai_extract_ok = true; ret out }
+    if provider == 3 {
+      out = extract_field("\"response\"", 0, 0)
+      if out > 0 { ai_extract_ok = true; ret out }
+    }
+  }
+  // Error shapes: {"error":{"message":"..."}} (Anthropic /
+  // OpenAI) and {"error":"..."} (Ollama).
+  pos := find_sub(buf, n, "\"error\"", 0)
+  if pos >= 0 {
+    i := pos + 7
+    for i < n && buf[i] != ':' { i += 1 }
+    if i < n {
+      i += 1
+      for i < n && buf[i] == ' ' { i += 1 }
+      out := append_to(dst, 0, "AI error: ")
+      if i < n && buf[i] == 34 {
+        ret parse_json_str(i, out)
+      }
+      msg := extract_field("\"message\"", pos, out)
+      if msg > out { ret msg }
+      ret append_to(dst, out,
+                    "provider returned an error (see raw reply)")
+    }
+  }
+  ret 0
+}
+// First ``` fenced block (language line skipped) into dst.
+fn extract_code_block(buf:[]u8, n:i64, dst:[]u8) -> i64 {
+  start := find_sub(buf, n, "```", 0)
+  if start < 0 { ret 0 }
+  i := start + 3
+  for i < n && buf[i] != 10 { i += 1 }
+  if i < n { i += 1 }
+  end := find_sub(buf, n, "```", i)
+  if end < 0 { end = n }
+  for end > i && (buf[end - 1] == 10 || buf[end - 1] == 13) {
+    end -= 1
+  }
+  if end <= i { ret 0 }
+  out := append_to(dst, 0, sub(buf, i, end))
+  out = append_to(dst, out, "\n")
+  ret out
+}
+
+// ----- preview accept / reject -----
+fn ai_insert_preview() {
+  if ai_preview_len == 0 { ret }
+  insert_str(sub(ai_preview_buf, 0, ai_preview_len))
+  ai_preview_len = 0
+  set_status("AI code inserted at cursor")
+}
+fn ai_replace_preview() {
+  if ai_preview_len == 0 { ret }
+  text_len = copy_to(text, sub(ai_preview_buf, 0, ai_preview_len))
+  cursor = 0
+  scroll_line = 0
+  dirty = true
+  ai_preview_len = 0
+  set_status("buffer replaced with AI code (unsaved)")
+}
+fn ai_dismiss_preview() {
+  ai_preview_len = 0
+  set_status("AI preview dismissed")
+}
+
+// ----- sending -----
+fn append_capped(dst:[]u8, at:i64, src:[]u8, cap:i64) -> i64 {
+  take := len(src)
+  if take > cap { take = cap }
+  ret append_to(dst, at, sub(src, 0, take))
+}
+fn ai_send() -> bool !io {
+  ai_last_ok = false
+  if !ai_configured() {
+    ai_setup_text()
+    set_status("AI not set up - see AI panel")
+    ret false
+  }
+  build_ai_request()
+  writefile("/tmp/tok-ide-ai-req.json",
+            sub(ai_req_buf, 0, ai_req_len))
+  // Create the curl config mode 600 BEFORE the key lands in
+  // it (writefile truncates, preserving the mode), and keep
+  // the key out of the curl command line / process list.
+  system("rm -f /tmp/tok-ide-ai.curlrc /tmp/tok-ide-ai-resp.json /tmp/tok-ide-ai-err.txt /tmp/tok-ide-ai-code.txt; touch /tmp/tok-ide-ai.curlrc; chmod 600 /tmp/tok-ide-ai.curlrc\0")
+  cn := build_curl_config()
+  writefile("/tmp/tok-ide-ai.curlrc",
+            sub(ai_cfgfile_buf, 0, cn))
+  set_ai_text("asking AI... (blocking, up to 60s)")
+  ai_preview_len = 0
+  set_status("asking AI...")
+  if dpy != 0 { draw() }
+  cmd_len := append_to(cmd_buf, 0,
+    "curl -sS --max-time 60 -K /tmp/tok-ide-ai.curlrc -o /tmp/tok-ide-ai-resp.json 2>/tmp/tok-ide-ai-err.txt; echo $? > /tmp/tok-ide-ai-code.txt")
+  if cmd_len < len(cmd_buf) {
+    cmd_buf[cmd_len] = 0
+    cmd_len += 1
+  }
+  system(sub(cmd_buf, 0, cmd_len))
+  system("rm -f /tmp/tok-ide-ai.curlrc /tmp/tok-ide-ai-req.json\0")
+  mark := arena_mark()
+  got := readfile("/tmp/tok-ide-ai-resp.json")
+  ai_resp_len = copy_to(ai_resp_buf, got)
+  arena_reset(mark)
+  err_got := readfile("/tmp/tok-ide-ai-err.txt")
+  err_len := copy_to(ai_cfgfile_buf, err_got)
+  arena_reset(mark)
+  code_got := readfile("/tmp/tok-ide-ai-code.txt")
+  curl_code := 0
+  for i in 0..len(code_got) {
+    if code_got[i] >= '0' && code_got[i] <= '9' {
+      curl_code = curl_code * 10 + i64(code_got[i]) - 48
+    }
+  }
+  arena_reset(mark)
+  out := ai_extract(ai_resp_buf, ai_resp_len, ai_provider,
+                    ai_text_buf)
+  ai_text_len = out
+  ai_scroll = 0
+  // A failed curl must never replay a stale/partial reply.
+  if out == 0 || (curl_code != 0 && ai_extract_ok) {
+    ai_text_len = append_to(ai_text_buf, 0,
+      "AI error: no usable reply")
+    if curl_code != 0 {
+      ai_text_len = append_to(ai_text_buf, ai_text_len,
+                              " (curl exit ")
+      ai_text_len = append_int(ai_text_buf, ai_text_len,
+                               curl_code)
+      ai_text_len = append_to(ai_text_buf, ai_text_len, ")")
+    }
+    ai_text_len = append_to(ai_text_buf, ai_text_len,
+      ". Is curl installed? Is the provider reachable / Ollama running? Check TOK_AI_PROVIDER, TOK_AI_MODEL, TOK_AI_URL.\n")
+    if err_len > 0 {
+      ai_text_len = append_to(ai_text_buf, ai_text_len,
+                              sub(ai_cfgfile_buf, 0, err_len))
+    }
+    if ai_resp_len > 0 {
+      ai_text_len = append_to(ai_text_buf, ai_text_len,
+                              "\nRaw reply:\n")
+      ai_text_len = append_capped(ai_text_buf, ai_text_len,
+        sub(ai_resp_buf, 0, ai_resp_len), 2000)
+    }
+    set_status("AI request failed")
+    ret false
+  }
+  if !ai_extract_ok {
+    set_status("AI returned an error")
+    ret false
+  }
+  ai_last_ok = true
+  if ai_action == 1 || ai_action == 3 {
+    ai_preview_len = extract_code_block(ai_text_buf,
+                                        ai_text_len,
+                                        ai_preview_buf)
+    if ai_preview_len > 0 {
+      ai_text_len = append_to(ai_text_buf, ai_text_len,
+        "\n\n[Code preview ready: Insert at cursor, Replace whole buffer, or Dismiss.]")
+    } else {
+      ai_text_len = append_to(ai_text_buf, ai_text_len,
+        "\n\n[No code block in reply, so nothing to insert.]")
+    }
+  }
+  set_status("AI replied")
+  ret true
+}
+// Build the user prompt for an action and send it. `input`
+// is the typed question/description for ask/generate.
+fn ai_do_action(action:i64, input:[]u8) !io {
+  ai_action = action
+  ai_open = true
+  ai_include_last = action == 0
+  n := 0
+  if action == 0 {
+    if len(input) == 0 { set_status("ask: type a question"); ret }
+    n = append_capped(ai_user_buf, n, input, 8000)
+    n = append_to(ai_user_buf, n, "\n\nCurrent file (")
+    n = append_to(ai_user_buf, n, sub(path_buf, 0, path_len))
+    n = append_to(ai_user_buf, n, "):\n```tok\n")
+    n = append_capped(ai_user_buf, n, sub(text, 0, text_len),
+                      40000)
+    n = append_to(ai_user_buf, n, "\n```")
+  } else if action == 1 {
+    if len(input) == 0 {
+      set_status("generate: describe the code")
+      ret
+    }
+    n = append_to(ai_user_buf, n, "Write Tok code for: ")
+    n = append_capped(ai_user_buf, n, input, 8000)
+    n = append_to(ai_user_buf, n,
+      "\nReturn one complete program in a single ```tok block. Current file for context:\n```tok\n")
+    n = append_capped(ai_user_buf, n, sub(text, 0, text_len),
+                      20000)
+    n = append_to(ai_user_buf, n, "\n```")
+  } else if action == 2 {
+    n = append_to(ai_user_buf, n,
+      "Explain this Tok file plainly: what it does, how, and anything surprising.\n```tok\n")
+    n = append_capped(ai_user_buf, n, sub(text, 0, text_len),
+                      40000)
+    n = append_to(ai_user_buf, n, "\n```")
+  } else if action == 3 {
+    if !ai_has_run {
+      set_ai_text("Fix error needs a Run first, so there is an error/output to send.\n\nPress Run, then Fix error. The current code and the last Run output are sent to your provider; the proposed fix is previewed and only applied if you press Replace.")
+      set_status("run first, then Fix error")
+      ret
+    }
+    n = append_to(ai_user_buf, n,
+      "This Tok program failed or misbehaved. Fix it and return the COMPLETE corrected file in one ```tok block, with one sentence on the cause.\n\nRun output / error:\n")
+    n = append_capped(ai_user_buf, n,
+                      sub(ai_last_run_buf, 0, ai_last_run_len),
+                      16000)
+    n = append_to(ai_user_buf, n, "\n\nCode:\n```tok\n")
+    n = append_capped(ai_user_buf, n, sub(text, 0, text_len),
+                      40000)
+    n = append_to(ai_user_buf, n, "\n```")
+  } else {
+    if asm_len == 0 { do_asm() }
+    n = append_to(ai_user_buf, n,
+      "Explain this assembly (generated from the current Tok file): the shape of the code, calling convention, and where the Tok constructs went.\n```\n")
+    n = append_capped(ai_user_buf, n, sub(asm_buf, 0, asm_len),
+                      40000)
+    n = append_to(ai_user_buf, n, "\n```")
+  }
+  ai_user_len = n
+  ok := ai_send()
+  if ok && action == 0 {
+    ai_last_q_len = copy_to(ai_last_q_buf, input)
+    ai_last_a_len = copy_to(ai_last_a_buf,
+                            sub(ai_text_buf, 0, ai_text_len))
+  }
+}
+
+// ----- panel layout + drawing (zero-alloc) -----
+fn ai_panel_w() -> i64 {
+  if !ai_open { ret 0 }
+  w := win_w * 42 / 100
+  if w < 320 { w = 320 }
+  if w > 460 { w = 460 }
+  max_w := win_w - sidebar_w() - 240
+  if w > max_w { w = max_w }
+  if w < 260 { w = 260 }
+  ret w
+}
+fn ai_panel_x() -> i64 { ret win_w - ai_panel_w() }
+fn ai_btn_row_h() -> i64 { ret line_h + 12 }
+fn ai_btns_y() -> i64 { ret top_h() + 30 + line_h }
+fn ai_btn_y(row:i64) -> i64 {
+  ret ai_btns_y() + row * (ai_btn_row_h() + 8)
+}
+fn ai_btn_w() -> i64 { ret (ai_panel_w() - 28) / 2 }
+fn ai_btn_x(col:i64) -> i64 {
+  ret ai_panel_x() + 10 + col * (ai_btn_w() + 8)
+}
+fn ai_preview_y() -> i64 { ret ai_btn_y(3) }
+fn ai_prev_btn_w() -> i64 { ret (ai_panel_w() - 36) / 3 }
+fn ai_prev_btn_x(col:i64) -> i64 {
+  ret ai_panel_x() + 10 + col * (ai_prev_btn_w() + 8)
+}
+fn ai_resp_y() -> i64 {
+  y := ai_btn_y(3)
+  if ai_preview_len > 0 { y = ai_btn_y(4) }
+  ret y + 6
+}
+fn ai_btn_label(i:i64) -> []u8 {
+  if i == 0 { ret "Ask" }
+  if i == 1 { ret "Generate" }
+  if i == 2 { ret "Explain" }
+  if i == 3 { ret "Fix error" }
+  if i == 4 { ret "Explain asm" }
+  ret "Close"
+}
+fn draw_ai_btn(x:i64, y:i64, w:i64, label:[]u8,
+               accent:bool) !io {
+  bg := C_HOVER
+  if accent { bg = C_ACCENT }
+  fill(x, y, w, ai_btn_row_h(), bg)
+  lx := x + (w - len(label) * char_w) / 2
+  if lx < x + 4 { lx = x + 4 }
+  ly := y + (ai_btn_row_h() + font_ascent - font_descent) / 2
+  draw_str(lx, ly, label, C_WHITE)
+}
+fn draw_ai_panel() !io {
+  px := ai_panel_x()
+  pw := ai_panel_w()
+  py := top_h()
+  ph := win_h - top_h() - status_h()
+  fill(px, py, pw, ph, C_BG)
+  fill(px, py, 2, ph, C_ACCENT)
+  fill(px + 2, py, pw - 2, 22, C_HOVER)
+  draw_str(px + 12, py + 15, "AI", C_WHITE)
+  draw_str(px + 12 + 3 * char_w, py + 15, "wheel scrolls",
+           C_MUTED)
+  // provider / model line, truncated to the panel
+  info_y := py + 30 + font_ascent
+  max_chars := (pw - 20) / char_w
+  shown := 0
+  if ai_provider == 0 {
+    draw_str(px + 10, info_y, "not set up", C_SECOND)
+  } else {
+  draw_str(px + 10, info_y, ai_provider_name(), C_SECOND)
+  shown += len(ai_provider_name())
+  if shown + 3 < max_chars {
+    draw_str(px + 10 + shown * char_w, info_y, " / ", C_MUTED)
+    shown += 3
+    model := ai_effective_model()
+    take := len(model)
+    if shown + take > max_chars { take = max_chars - shown }
+    if take > 0 {
+      draw_buf(px + 10 + shown * char_w, info_y,
+               sub(model, 0, take), C_WHITE)
+    }
+  }
+  }
+  for i in 0..6 {
+    row := i / 2
+    col := i % 2
+    draw_ai_btn(ai_btn_x(col), ai_btn_y(row), ai_btn_w(),
+                ai_btn_label(i), i == 0)
+  }
+  if ai_preview_len > 0 {
+    py2 := ai_preview_y()
+    draw_ai_btn(ai_prev_btn_x(0), py2, ai_prev_btn_w(),
+                "Insert", true)
+    draw_ai_btn(ai_prev_btn_x(1), py2, ai_prev_btn_w(),
+                "Replace", false)
+    draw_ai_btn(ai_prev_btn_x(2), py2, ai_prev_btn_w(),
+                "Dismiss", false)
+  }
+  // response text, word-wrapped, scrollable; no allocs
+  ry := ai_resp_y()
+  fill(px + 2, ry - 4, pw - 2, 1, C_HOVER)
+  chars := (pw - 20) / char_w
+  if chars < 10 { chars = 10 }
+  visible := (py + ph - ry - 6) / line_h
+  if visible < 1 { visible = 1 }
+  i := 0
+  line := 0
+  drawn := 0
+  for i <= ai_text_len && drawn < visible {
+    if i >= ai_text_len && ai_text_len > 0 { break }
+    end := i
+    last_space := 0 - 1
+    for end < ai_text_len && end - i < chars &&
+        ai_text_buf[end] != 10 {
+      if ai_text_buf[end] == ' ' { last_space = end }
+      end += 1
+    }
+    next := end
+    if end < ai_text_len && ai_text_buf[end] == 10 {
+      next = end + 1
+    } else if end < ai_text_len && last_space > i {
+      end = last_space
+      next = end + 1
+    }
+    if line >= ai_scroll {
+      if end > i {
+        draw_buf(px + 10, ry + font_ascent + drawn * line_h,
+                 sub(ai_text_buf, i, end), C_WHITE)
+      }
+      drawn += 1
+    }
+    line += 1
+    if next <= i { next = i + 1 }
+    i = next
+    if ai_text_len == 0 { break }
+  }
+}
+fn ai_handle_click(x:i64, y:i64) !io {
+  for i in 0..6 {
+    bx := ai_btn_x(i % 2)
+    by := ai_btn_y(i / 2)
+    if x >= bx && x < bx + ai_btn_w() && y >= by &&
+       y < by + ai_btn_row_h() {
+      if i == 0 { start_prompt(3) }
+      if i == 1 { start_prompt(4) }
+      if i == 2 { ai_do_action(2, "") }
+      if i == 3 { ai_do_action(3, "") }
+      if i == 4 { ai_do_action(4, "") }
+      if i == 5 { ai_open = false }
+      ret
+    }
+  }
+  if ai_preview_len > 0 {
+    by := ai_preview_y()
+    if y >= by && y < by + ai_btn_row_h() {
+      for col in 0..3 {
+        bx := ai_prev_btn_x(col)
+        if x >= bx && x < bx + ai_prev_btn_w() {
+          if col == 0 { ai_insert_preview() }
+          if col == 1 { ai_replace_preview() }
+          if col == 2 { ai_dismiss_preview() }
+          ret
+        }
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------- selftest
@@ -1300,6 +2224,147 @@ fn selftest() -> i64 !io {
         exp_buf[0] == '/' &&
         contains(exp_buf, exp_len, "tok-selftest-nope.tok"))
   prompt_mode = 0
+  // ----- AI: JSON escape -----
+  esc_src := "a\"b\\c\nd\te"
+  en := json_escape_to(ai_req_buf, 0, esc_src)
+  check("ai-json-escape",
+        buf_eq(ai_req_buf, en, "a\\\"b\\\\c\\nd\\te"))
+  ai_preview_buf[0] = 'x'
+  ai_preview_buf[1] = 1
+  ai_preview_buf[2] = 'y'
+  en = json_escape_to(ai_req_buf, 0, sub(ai_preview_buf, 0, 3))
+  check("ai-json-escape-control",
+        buf_eq(ai_req_buf, en, "x\\u0001y"))
+  // ----- AI: response extraction, all provider shapes -----
+  anth := "{\"id\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"hi\\nthere \\u0041\"},{\"type\":\"text\",\"text\":\"!\"}]}"
+  xn := ai_extract(anth, len(anth), 1, ai_text_buf)
+  check("ai-extract-anthropic", ai_extract_ok &&
+        buf_eq(ai_text_buf, xn, "hi\nthere A!"))
+  oai := "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"say \\\"yo\\\" \\\\ ok\"}}]}"
+  xn = ai_extract(oai, len(oai), 2, ai_text_buf)
+  check("ai-extract-openai", ai_extract_ok &&
+        buf_eq(ai_text_buf, xn, "say \"yo\" \\ ok"))
+  oll := "{\"model\":\"llama3.1\",\"message\":{\"role\":\"assistant\",\"content\":\"local hi\"},\"done\":true}"
+  xn = ai_extract(oll, len(oll), 3, ai_text_buf)
+  check("ai-extract-ollama-chat", ai_extract_ok &&
+        buf_eq(ai_text_buf, xn, "local hi"))
+  oll2 := "{\"response\":\"gen hi\\u00e9\"}"
+  xn = ai_extract(oll2, len(oll2), 3, ai_text_buf)
+  check("ai-extract-ollama-generate-unicode", ai_extract_ok &&
+        xn == 8 && ai_text_buf[6] == 0xc3 &&
+        ai_text_buf[7] == 0xa9)
+  err1 := "{\"error\":{\"type\":\"auth\",\"message\":\"bad key\"}}"
+  xn = ai_extract(err1, len(err1), 1, ai_text_buf)
+  check("ai-extract-error-object", !ai_extract_ok &&
+        buf_eq(ai_text_buf, xn, "AI error: bad key"))
+  err2 := "{\"error\":\"model not found\"}"
+  xn = ai_extract(err2, len(err2), 3, ai_text_buf)
+  check("ai-extract-error-string", !ai_extract_ok &&
+        buf_eq(ai_text_buf, xn, "AI error: model not found"))
+  // ----- AI: code block extraction -----
+  reply := "Here:\n```tok\nfn main() !io { print(1) }\n```\ndone"
+  xn = extract_code_block(reply, len(reply), ai_preview_buf)
+  check("ai-code-block",
+        buf_eq(ai_preview_buf, xn,
+               "fn main() !io { print(1) }\n"))
+  xn = extract_code_block("no code here", 12, ai_preview_buf)
+  check("ai-code-block-none", xn == 0)
+  // ----- AI: config parse -----
+  cfg := "# comment\nprovider=ollama\nmodel = llama3.2 \nurl=\"http://x:1/api/chat\"\nTOK_AI_KEY=sekrit\n"
+  parse_ai_config(cfg, len(cfg))
+  check("ai-config-parse", ai_provider == 3 &&
+        buf_eq(ai_model_buf, ai_model_len, "llama3.2") &&
+        buf_eq(ai_url_buf, ai_url_len, "http://x:1/api/chat") &&
+        ai_configured())
+  // ----- AI: request building, key never in body -----
+  set_ai_field(0, "openai")
+  set_ai_field(1, "SECRETKEY123")
+  set_ai_field(2, "test-model")
+  ai_url_len = 0
+  ai_user_len = copy_to(ai_user_buf, "hello \"ai\"")
+  ai_include_last = false
+  ai_last_q_len = 0
+  ai_last_a_len = 0
+  build_ai_request()
+  check("ai-request-openai-no-key-leak",
+        contains(ai_req_buf, ai_req_len, "test-model") &&
+        contains(ai_req_buf, ai_req_len, "hello \\\"ai\\\"") &&
+        contains(ai_req_buf, ai_req_len, "Tok IDE") &&
+        !contains(ai_req_buf, ai_req_len, "SECRETKEY123"))
+  ai_last_q_len = copy_to(ai_last_q_buf, "earlier q")
+  ai_last_a_len = copy_to(ai_last_a_buf, "earlier a")
+  ai_include_last = true
+  build_ai_request()
+  check("ai-request-last-exchange",
+        contains(ai_req_buf, ai_req_len, "earlier q") &&
+        contains(ai_req_buf, ai_req_len, "earlier a"))
+  set_ai_field(0, "anthropic")
+  build_ai_request()
+  check("ai-request-anthropic-shape",
+        contains(ai_req_buf, ai_req_len, "max_tokens") &&
+        contains(ai_req_buf, ai_req_len, "\"system\""))
+  set_ai_field(0, "ollama")
+  ai_key_len = 0
+  build_ai_request()
+  check("ai-request-ollama-shape",
+        contains(ai_req_buf, ai_req_len, "\"stream\":false"))
+  cn := build_curl_config()
+  check("ai-curl-config-no-key-ollama",
+        contains(ai_cfgfile_buf, cn, "data-binary") &&
+        !contains(ai_cfgfile_buf, cn, "Authorization"))
+  set_ai_field(0, "anthropic")
+  set_ai_field(1, "SECRETKEY123")
+  cn = build_curl_config()
+  check("ai-curl-config-key-in-header-file",
+        contains(ai_cfgfile_buf, cn, "x-api-key: SECRETKEY123"))
+  // ----- AI: preview insert / replace / dismiss -----
+  text_len = copy_to(text, "ab\n")
+  cursor = 2
+  ai_preview_len = copy_to(ai_preview_buf, "XY")
+  ai_insert_preview()
+  check("ai-preview-insert", ai_preview_len == 0 &&
+        buf_eq(text, text_len, "abXY\n"))
+  ai_preview_len = copy_to(ai_preview_buf, "fn main() !io {}\n")
+  ai_replace_preview()
+  check("ai-preview-replace", ai_preview_len == 0 &&
+        buf_eq(text, text_len, "fn main() !io {}\n") && dirty)
+  ai_preview_len = copy_to(ai_preview_buf, "junk")
+  ai_dismiss_preview()
+  check("ai-preview-dismiss", ai_preview_len == 0 &&
+        buf_eq(text, text_len, "fn main() !io {}\n"))
+  check("ai-diff-line-count",
+        total_lines(text, text_len) == 2)
+  // ----- AI: panel layout leaves a usable editor -----
+  ai_open = true
+  check("ai-panel-layout", ai_panel_w() >= 260 &&
+        ai_panel_w() <= 460 && editor_w() > 240 &&
+        ai_btn_x(1) + ai_btn_w() <= win_w &&
+        ai_prev_btn_x(2) + ai_prev_btn_w() <= win_w &&
+        ai_resp_y() < win_h - status_h())
+  ai_open = false
+  check("ai-panel-closed-editor-full",
+        editor_w() == win_w - sidebar_w())
+  // AI helpers must not alloc either (redraw/request path).
+  ai_mark := arena_mark()
+  build_ai_request()
+  xn = ai_extract(oll, len(oll), 3, ai_text_buf)
+  parse_ai_config(cfg, len(cfg))
+  check("ai-helpers-no-alloc", arena_mark() == ai_mark)
+  // Ask dialog reuses the modal prompt, starts empty.
+  start_prompt(3)
+  for c in "why?" { prompt_key(0, false, c) }
+  check("ai-ask-prompt-typing", prompt_mode == 3 &&
+        buf_eq(prompt_buf, prompt_len, "why?"))
+  prompt_key(0xff1b, false, 0)
+  check("ai-ask-prompt-esc", prompt_mode == 0)
+  // leave no fake key/provider behind in this process
+  ai_provider = 0
+  ai_key_len = 0
+  ai_model_len = 0
+  ai_url_len = 0
+  ai_text_len = 0
+  ai_last_q_len = 0
+  ai_last_a_len = 0
   load_example(0)
   if fails == 0 {
     print("selftest: all passed\n")
@@ -1312,12 +2377,32 @@ fn selftest() -> i64 !io {
 // ---------------------------------------------------------- main
 fn main() -> i64 !io {
   demo := false
+  demo_ai := false
   shot := ""
   i := 1
   for i < nargs() {
     a := arg(i)
     if slice_eq(a, "--selftest") { ret selftest() }
+    else if slice_eq(a, "--ai-test") {
+      // One headless AI request (mock-server / on-box proof):
+      // config+env as usual, print the reply, exit 0/1.
+      load_ai_config()
+      prompt := "Say hello from Tok in one short sentence."
+      if i + 1 < nargs() { prompt = arg(i + 1) }
+      ai_action = 0
+      ai_include_last = false
+      ai_user_len = copy_to(ai_user_buf, prompt)
+      ok := ai_send()
+      print(sub(ai_text_buf, 0, ai_text_len))
+      print("\n")
+      if ok { ret 0 }
+      ret 1
+    }
     else if slice_eq(a, "--demo") { demo = true }
+    else if slice_eq(a, "--demo-ai") {
+      demo = true
+      demo_ai = true
+    }
     else if slice_eq(a, "--screenshot") {
       i += 1
       if i < nargs() { shot = arg(i) }
@@ -1332,6 +2417,7 @@ fn main() -> i64 !io {
   }
   probe_base()
   load_example(0)
+  load_ai_config()
   dpy = XOpenDisplay(0)
   if dpy == 0 {
     eprint("tok-ide: cannot open display (is DISPLAY set? ")
@@ -1391,6 +2477,16 @@ fn main() -> i64 !io {
     load_example(1)
     do_run()
     do_asm()
+    if demo_ai {
+      // Screenshot state: panel open, deliberately no-key,
+      // whatever config this machine happens to have.
+      ai_provider = 0
+      ai_key_len = 0
+      ai_model_len = 0
+      ai_url_len = 0
+      ai_open = true
+      ai_setup_text()
+    }
     draw()
     if len(shot) > 0 {
       if save_screenshot(shot) {

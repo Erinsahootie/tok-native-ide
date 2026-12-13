@@ -1,0 +1,17 @@
+# Tok Native IDE
+
+> Graphical IDE for Tok, written in Tok itself (`ide.tok`, GUI
+> over Xlib via `extern fn` C interop; Wayland through XWayland).
+> Pluto colours, no menu bar. MIT.
+
+Build: `./build.sh` (needs python3, clang, ld, libX11, sibling
+`../tok-lang`), or `./build.sh --selfhost` to compile it with
+the self-hosted Tok compiler. Run `./tok-ide`;
+`./tok-ide --selftest` for headless checks. Editor with
+highlighting, examples rail, Run, Output/Assembly panes
+(RISC-V/x86-64, opt/no-opt), token counter, Open/Save dialog.
+
+Tok language, books, and AI tools (tokpack/tokindex/tokdigest +
+MCP server): https://github.com/Erinsahootie/tok-lang and
+https://github.com/Erinsahootie/tok-tools — read
+tok-lang/book/Tok-for-AI.md before writing Tok.
