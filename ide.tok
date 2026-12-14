@@ -7,7 +7,7 @@
 //
 // On Wayland this runs through XWayland (DISPLAY is set there);
 // there is no native Wayland protocol code here -- that would need
-// structs/callbacks Tok does not have yet. See README.md.
+// callbacks Tok does not have yet. See README.md.
 //
 // Layout (Pluto colours, less is better, no menu bar/hamburger):
 //   top bar    title, Run / Asm / target / opt / Open / Save /
@@ -140,7 +140,7 @@ pos_buf := alloc(u8, 64)
 
 target_riscv := false
 opt := true
-run_len := 0              // scan_run results (no structs yet)
+run_len := 0              // scan_run results
 run_kind := 0
 
 // ---------------------------------------------------------- AI state
@@ -326,7 +326,9 @@ fn is_keyword(buf:[]u8, off:i64, n:i64) -> bool {
       word_is(buf, off, n, "break") ||
       word_is(buf, off, n, "continue") ||
       word_is(buf, off, n, "true") || word_is(buf, off, n, "false") ||
-      word_is(buf, off, n, "extern")
+      word_is(buf, off, n, "extern") ||
+      word_is(buf, off, n, "struct") ||
+      word_is(buf, off, n, "enum") || word_is(buf, off, n, "match")
 }
 fn is_type_or_builtin(buf:[]u8, off:i64, n:i64) -> bool {
   ret word_is(buf, off, n, "i64") || word_is(buf, off, n, "i32") ||
@@ -1271,7 +1273,7 @@ fn save_screenshot(path:[]u8) -> bool !io {
 // Condensed from tok-lang/book/Tok-for-AI.md (implemented
 // subset only). Keep in sync when the language grows.
 fn ai_system_prompt() -> []u8 {
-  ret "You are the AI panel inside the Tok IDE. Tok is a small systems language: few tokens, one way to do each thing, no implicit conversions, effects in signatures, compiles to RISC-V and x86-64 assembly. Answer with code in the IMPLEMENTED subset only.\nTypes: i64 i32 u8 bool, slices []T (T scalar), void by omitting -> Type. No floats, structs, enums, match, ptr, nested slices, modules, shifts/bitwise (use * / % by powers of two), ++/--, ternary, macros, closures, methods, string interpolation, const, type annotations on declarations (x:i64 := 1 is an error).\nSyntax: fn name(a:i64, b:[]u8) -> i64 !io { ... } (!io only if it does IO; pure fns omit it). Declare x := expr, assign x = expr, compound += -= *=. ret expr (bare ret only before } or ;). if cond { } else if cond { } else { } - braces always. Loops: for i in 0..n { } (end exclusive), for x in xs { }, for cond { } (while). break/continue. Comments // only. Statements need no terminator; adjacency can continue an expression onto the next line, use ; when in doubt.\nNo implicit conversions: binary operands and assignments must match types exactly; convert with i64(x) i32(x) u8(x). Integer literals adapt to context if they fit. Char literals are u8 ('a' prints 97). Strings are []u8, not NUL-terminated; escapes only \\n \\t \\r \\0 \\\\ \\\" \\'. Arithmetic wraps; / truncates toward zero; % takes dividend sign. && || short-circuit and need bool. Indexing is bounds-checked and needs an i64 index. Max 6 argument registers on x86-64: keep Tok functions to 6 slots (a slice is 2 slots).\nBuiltins: print(x) eprint(x) len(xs) alloc(T,n) sub(xs,a,b) addr(xs) readfile(path)->[]u8 (empty on failure) writefile(path,data)->bool nargs() arg(i) exit(n) arena_mark() arena_reset(mark). Memory is one bump arena: alloc never frees; for repeated reads use mark := arena_mark(), read, copy out, arena_reset(mark). Array literals [1, 2, 3] allocate in the arena. No stdin builtin. extern fn name(a:i64) -> i32 !io declares a C function (pointers are i64, slice params cross as ptr+len, no callbacks).\nStyle: short, plain, working code. When asked for code, return ONE ```tok fenced block with a complete program (fn main() !io if it prints) and at most a sentence or two outside it. When fixing, return the complete corrected file in one ```tok block. Never invent syntax outside this subset."
+  ret "You are the AI panel inside the Tok IDE. Tok is a small systems language: few tokens, one way to do each thing, no implicit conversions, effects in signatures, compiles to RISC-V and x86-64 assembly. Answer with code in the IMPLEMENTED subset only.\nTypes: i64 i32 u8 bool, slices []T, structs (struct P { x:i64, y:i64 }, literal P{x:1, y:2}, p.x, C layout, value copies), enums (enum E { A(i64), B }, E.A(1), E.B) with exhaustive match (match e { A(n) => n, B => 0 }, block arms as statement), void by omitting -> Type. No floats, ptr, nested slices, modules, shifts/bitwise (use * / % by powers of two), ++/--, ternary, macros, closures, methods, string interpolation, const, type annotations on declarations (x:i64 := 1 is an error).\nSyntax: fn name(a:i64, b:[]u8) -> i64 !io { ... } (!io only if it does IO; pure fns omit it). Declare x := expr, assign x = expr, compound += -= *=. ret expr (bare ret only before } or ;). if cond { } else if cond { } else { } - braces always. Loops: for i in 0..n { } (end exclusive), for x in xs { }, for cond { } (while). break/continue. Comments // only. Statements need no terminator; adjacency can continue an expression onto the next line, use ; when in doubt.\nNo implicit conversions: binary operands and assignments must match types exactly; convert with i64(x) i32(x) u8(x). Integer literals adapt to context if they fit. Char literals are u8 ('a' prints 97). Strings are []u8, not NUL-terminated; escapes only \\n \\t \\r \\0 \\\\ \\\" \\'. Arithmetic wraps; / truncates toward zero; % takes dividend sign. && || short-circuit and need bool. Indexing is bounds-checked and needs an i64 index. Max 6 argument registers on x86-64: keep Tok functions to 6 slots (a slice is 2 slots).\nBuiltins: print(x) eprint(x) len(xs) alloc(T,n) sub(xs,a,b) addr(xs) readfile(path)->[]u8 (empty on failure) writefile(path,data)->bool nargs() arg(i) exit(n) arena_mark() arena_reset(mark). Memory is one bump arena: alloc never frees; for repeated reads use mark := arena_mark(), read, copy out, arena_reset(mark). Array literals [1, 2, 3] allocate in the arena. No stdin builtin. extern fn name(a:i64) -> i32 !io declares a C function (pointers are i64, slice params cross as ptr+len, no callbacks).\nStyle: short, plain, working code. When asked for code, return ONE ```tok fenced block with a complete program (fn main() !io if it prints) and at most a sentence or two outside it. When fixing, return the complete corrected file in one ```tok block. Never invent syntax outside this subset."
 }
 
 fn ai_provider_name() -> []u8 {
@@ -2123,6 +2125,10 @@ fn selftest() -> i64 !io {
   }
   scan_run("fn", 0, 2)
   check("highlight-keyword", run_kind == 1 && run_len == 2)
+  scan_run("struct", 0, 6)
+  check("highlight-struct", run_kind == 1 && run_len == 6)
+  scan_run("match", 0, 5)
+  check("highlight-match", run_kind == 1 && run_len == 5)
   scan_run("i64", 0, 3)
   check("highlight-type", run_kind == 5 && run_len == 3)
   scan_run("print", 0, 5)
