@@ -223,3 +223,10 @@ window (panes follow, no smearing); click Save (dialog appears centre-screen), s
 check `echo $DISPLAY` — XWayland must be providing it.
 
 MIT licence — see [LICENSE](LICENSE).
+
+## Version
+
+Current version: **0.2.0** — family-wide semantic versioning by
+stage/round (patch = fixes, minor = feature stage, major =
+breaking), recorded in `VERSION`; see `CHANGELOG.md` and the
+family changelog in tok-lang.
