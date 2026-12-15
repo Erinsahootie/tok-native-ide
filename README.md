@@ -104,6 +104,9 @@ only for comments and line numbers). No menu bar, no hamburger.
 
 ## AI panel (bring your own key, or local Ollama)
 
+Providers: Anthropic Claude, OpenAI-compatible, Google
+Gemini, DeepSeek, or local Ollama.
+
 **AI** button / Ctrl+I opens a right-side panel: **Ask**
 (question, packed context — see below — last exchange kept),
 **Generate** (describe code, preview, Insert at cursor or
@@ -125,13 +128,39 @@ launching), or the same settings in
 TOK_AI_PROVIDER=anthropic TOK_AI_KEY=sk-ant-... ./tok-ide
 # OpenAI-compatible (your key; TOK_AI_URL for other endpoints)
 TOK_AI_PROVIDER=openai TOK_AI_KEY=sk-... ./tok-ide
+# Google Gemini (your key from Google AI Studio,
+# https://aistudio.google.com/apikey; GEMINI_API_KEY also works
+# as the key if TOK_AI_KEY is unset)
+TOK_AI_PROVIDER=gemini TOK_AI_KEY=AIza... ./tok-ide
+# DeepSeek (your key; OpenAI-compatible; DEEPSEEK_API_KEY also
+# works as the key if TOK_AI_KEY is unset)
+TOK_AI_PROVIDER=deepseek TOK_AI_KEY=sk-... ./tok-ide
 # Local Ollama (no key; needs `ollama serve` + a pulled model)
 TOK_AI_PROVIDER=ollama TOK_AI_MODEL=llama3.1 ./tok-ide
 ```
 
 `TOK_AI_MODEL` overrides the model (defaults
-`claude-3-5-sonnet-latest`, `gpt-4o-mini`, `llama3.1`);
-`TOK_AI_URL` overrides the full endpoint URL. Never commit a
+`claude-3-5-sonnet-latest`, `gpt-4o-mini`,
+`gemini-2.5-flash`, `deepseek-flash`, `llama3.1`).
+
+Model presets — set provider + `TOK_AI_MODEL` (or `provider=` /
+`model=` in `ai.conf`). Standard API model IDs; the model stays
+editable, and if your key cannot use one the provider rejects it
+and you pick another model:
+
+| Preset | `TOK_AI_PROVIDER` | `TOK_AI_MODEL` |
+|---|---|---|
+| Claude Opus 5.5 | `anthropic` | `claude-opus-5-5` |
+| GPT-6.2 Sol | `openai` | `gpt-6.2-sol` |
+| Claude Fable 5.2 | `anthropic` | `claude-fable-5-2` |
+| Gemini 4 Neon | `gemini` | `gemini-4-neon` |
+| DeepSeek V4.1 Flash | `deepseek` | `deepseek-flash` |
+
+The same list is in the panel's setup text.
+`TOK_AI_URL` overrides the full endpoint URL (for Gemini the
+default is built from the model:
+`https://generativelanguage.googleapis.com/v1beta/models/<model>:generateContent`,
+key in the `x-goog-api-key` header, never in the URL). Never commit a
 key — config lives outside the repo, and the key is sent only
 as a header, never in the request body.
 
@@ -154,7 +183,7 @@ writes it to `/tmp/tok-ide-ai-req.json`, and runs `curl`
 (60s cap) with a curl config file created mode 600 holding
 the URL and key header, deleted right after the call — so the
 key is not in the process list. The reply JSON is parsed in
-Tok (Anthropic / OpenAI / Ollama shapes, error messages,
+Tok (Anthropic / OpenAI / Gemini / DeepSeek / Ollama shapes, error messages,
 `\uXXXX` escapes). **The call blocks the IDE** while it waits
 ("asking AI..." is drawn first); Tok has no threads yet.
 Privacy: your code/question go to the provider you chose —
@@ -202,7 +231,7 @@ Wayland/XWayland session still needs eyes on it:
 ```sh
 cd tok-native-ide   # sibling of tok-lang/
 ./build.sh --selfhost
-./tok-ide --selftest        # expect: 113 PASS, selftest: all passed
+./tok-ide --selftest        # expect: 128 PASS, selftest: all passed
 ./tok-ide                   # window opens, Pluto colours
 ```
 

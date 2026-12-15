@@ -17,8 +17,9 @@
 //   bottom     Output pane | Assembly pane
 //   right      AI panel (Ctrl+I / AI button): Ask, Generate,
 //              Explain file, Fix error, Explain assembly.
-//              Bring-your-own key (Anthropic / OpenAI-compatible)
-//              or local Ollama, via a curl subprocess. No key =
+//              Bring-your-own key (Anthropic / OpenAI-compatible /
+//              Google Gemini) or local Ollama, via a curl
+//              subprocess. No key =
 //              the panel explains setup and the IDE still works.
 //   status     file, cursor, message (Open/Save prompt lives here)
 //
@@ -229,7 +230,8 @@ run_kind := 0
 // All buffers preallocated once: drawing the panel allocates
 // nothing, and request/response file reads are arena
 // mark/reset, same discipline as the rest of the IDE.
-// Provider: 0 none, 1 anthropic, 2 openai, 3 ollama.
+// Provider: 0 none, 1 anthropic, 2 openai, 3 ollama, 4 gemini,
+// 5 deepseek (OpenAI-compatible shape).
 ai_open := false
 ai_provider := 0
 ai_provider_buf := alloc(u8, 64)
@@ -240,6 +242,7 @@ ai_model_buf := alloc(u8, 128)
 ai_model_len := 0
 ai_url_buf := alloc(u8, 512)
 ai_url_len := 0
+ai_gemini_url_buf := alloc(u8, 512)
 ai_env_buf := alloc(u8, 1024)
 ai_path_buf := alloc(u8, 512)
 ai_text_buf := alloc(u8, 131072)
@@ -2105,8 +2108,9 @@ fn save_screenshot(path:[]u8) -> bool !io {
 }
 
 // ---------------------------------------------------------- AI panel
-// Bring-your-own key (Anthropic Claude, OpenAI-compatible) or
-// local Ollama. Config: env TOK_AI_PROVIDER / TOK_AI_KEY /
+// Bring-your-own key (Anthropic Claude, OpenAI-compatible,
+// Google Gemini, DeepSeek) or local Ollama. Config: env
+// TOK_AI_PROVIDER / TOK_AI_KEY /
 // TOK_AI_MODEL / TOK_AI_URL wins over ~/.config/tok-ide/ai.conf
 // (key=value lines: provider, key, model, url). Keys are never
 // written into this repo or the request body. Transport is a
@@ -2126,27 +2130,48 @@ fn ai_provider_name() -> []u8 {
   if ai_provider == 1 { ret "anthropic" }
   if ai_provider == 2 { ret "openai" }
   if ai_provider == 3 { ret "ollama" }
+  if ai_provider == 4 { ret "gemini" }
+  if ai_provider == 5 { ret "deepseek" }
   ret "none"
 }
 fn ai_effective_model() -> []u8 {
   if ai_model_len > 0 { ret sub(ai_model_buf, 0, ai_model_len) }
   if ai_provider == 1 { ret "claude-3-5-sonnet-latest" }
   if ai_provider == 2 { ret "gpt-4o-mini" }
+  if ai_provider == 4 { ret "gemini-2.5-flash" }
+  if ai_provider == 5 { ret "deepseek-flash" }
   ret "llama3.1"
 }
 fn ai_effective_url() -> []u8 {
   if ai_url_len > 0 { ret sub(ai_url_buf, 0, ai_url_len) }
+  if ai_provider == 4 {
+    // Gemini puts the model in the URL path. TOK_AI_URL, if
+    // set, is a full ...:generateContent URL used verbatim.
+    n := append_to(ai_gemini_url_buf, 0,
+      "https://generativelanguage.googleapis.com/v1beta/models/")
+    m := ai_effective_model()
+    if len(m) > 7 && slice_eq(sub(m, 0, 7), "models/") {
+      m = sub(m, 7, len(m))
+    }
+    n = append_to(ai_gemini_url_buf, n, m)
+    n = append_to(ai_gemini_url_buf, n, ":generateContent")
+    ret sub(ai_gemini_url_buf, 0, n)
+  }
   if ai_provider == 1 {
     ret "https://api.anthropic.com/v1/messages"
   }
   if ai_provider == 2 {
     ret "https://api.openai.com/v1/chat/completions"
   }
+  if ai_provider == 5 {
+    ret "https://api.deepseek.com/chat/completions"
+  }
   ret "http://localhost:11434/api/chat"
 }
 fn ai_configured() -> bool {
   if ai_provider == 3 { ret true }
-  if ai_provider == 1 || ai_provider == 2 {
+  if ai_provider == 1 || ai_provider == 2 ||
+     ai_provider == 4 || ai_provider == 5 {
     ret ai_key_len > 0
   }
   ret false
@@ -2156,7 +2181,7 @@ fn set_ai_text(msg:[]u8) {
   ai_scroll = 0
 }
 fn ai_setup_text() {
-  set_ai_text("AI is not set up yet. The IDE works fully without it.\n\nPick one provider, then restart the IDE (or set env before launching):\n\n1. Anthropic Claude (your key)\n   TOK_AI_PROVIDER=anthropic\n   TOK_AI_KEY=sk-ant-...\n\n2. OpenAI-compatible (your key)\n   TOK_AI_PROVIDER=openai\n   TOK_AI_KEY=sk-...\n   TOK_AI_URL=https://.../v1/chat/completions (optional)\n\n3. Local Ollama (no key, nothing leaves this machine)\n   TOK_AI_PROVIDER=ollama\n   TOK_AI_MODEL=llama3.1 (optional)\n\nOptional: TOK_AI_MODEL overrides the model for any provider.\n\nOr put the same settings in ~/.config/tok-ide/ai.conf:\n   provider=ollama\n   model=llama3.1\nEnv vars win over the file. Never commit a key.\n\nNeeds curl installed. Calls block the IDE for up to 60s.\nYour code is sent to the provider you chose (Ollama: local only).")
+  set_ai_text("AI is not set up yet. The IDE works fully without it.\n\nPick one provider, then restart the IDE (or set env before launching):\n\n1. Anthropic Claude (your key)\n   TOK_AI_PROVIDER=anthropic\n   TOK_AI_KEY=sk-ant-...\n\n2. OpenAI-compatible (your key)\n   TOK_AI_PROVIDER=openai\n   TOK_AI_KEY=sk-...\n   TOK_AI_URL=https://.../v1/chat/completions (optional)\n\n3. Google Gemini (your key, from Google AI Studio)\n   TOK_AI_PROVIDER=gemini\n   TOK_AI_KEY=AIza... (or GEMINI_API_KEY)\n   TOK_AI_MODEL=gemini-2.5-flash (optional)\n\n4. DeepSeek (your key, OpenAI-compatible)\n   TOK_AI_PROVIDER=deepseek\n   TOK_AI_KEY=sk-... (or DEEPSEEK_API_KEY)\n\n5. Local Ollama (no key, nothing leaves this machine)\n   TOK_AI_PROVIDER=ollama\n   TOK_AI_MODEL=llama3.1 (optional)\n\nOptional: TOK_AI_MODEL overrides the model for any provider.\n\nModel presets (set provider + TOK_AI_MODEL; standard API IDs,\neditable - if your key cannot use one, the provider rejects it\nand you pick another model):\n  Claude Opus 5.5      anthropic  claude-opus-5-5\n  GPT-6.2 Sol          openai     gpt-6.2-sol\n  Claude Fable 5.2     anthropic  claude-fable-5-2\n  Gemini 4 Neon        gemini     gemini-4-neon\n  DeepSeek V4.1 Flash  deepseek   deepseek-flash\n\nOr put the same settings in ~/.config/tok-ide/ai.conf:\n   provider=ollama\n   model=llama3.1\nEnv vars win over the file. Never commit a key.\n\nNeeds curl installed. Calls block the IDE for up to 60s.\nYour code is sent to the provider you chose (Ollama: local only).")
 }
 fn ai_help_text() {
   ai_text_len = append_to(ai_text_buf, 0, "AI ready: ")
@@ -2184,6 +2209,8 @@ fn set_ai_field(kind:i64, val:[]u8) {
     if slice_eq(val, "anthropic") { ai_provider = 1 }
     if slice_eq(val, "openai") { ai_provider = 2 }
     if slice_eq(val, "ollama") { ai_provider = 3 }
+    if slice_eq(val, "gemini") { ai_provider = 4 }
+    if slice_eq(val, "deepseek") { ai_provider = 5 }
   }
   if kind == 1 { ai_key_len = copy_to(ai_key_buf, val) }
   if kind == 2 { ai_model_len = copy_to(ai_model_buf, val) }
@@ -2261,6 +2288,12 @@ fn load_ai_config() !io {
   }
   apply_ai_env(0, "TOK_AI_PROVIDER\0")
   apply_ai_env(1, "TOK_AI_KEY\0")
+  if ai_key_len == 0 && ai_provider == 4 {
+    apply_ai_env(1, "GEMINI_API_KEY\0")
+  }
+  if ai_key_len == 0 && ai_provider == 5 {
+    apply_ai_env(1, "DEEPSEEK_API_KEY\0")
+  }
   apply_ai_env(2, "TOK_AI_MODEL\0")
   apply_ai_env(3, "TOK_AI_URL\0")
 }
@@ -2302,9 +2335,40 @@ fn append_msg(at:i64, role:[]u8, body:[]u8) -> i64 {
   n = append_to(ai_req_buf, n, "\"}")
   ret n
 }
+fn append_gemini_msg(at:i64, role:[]u8, body:[]u8) -> i64 {
+  n := append_to(ai_req_buf, at, "{\"role\":\"")
+  n = append_to(ai_req_buf, n, role)
+  n = append_to(ai_req_buf, n, "\",\"parts\":[{\"text\":\"")
+  n = json_escape_to(ai_req_buf, n, body)
+  n = append_to(ai_req_buf, n, "\"}]}")
+  ret n
+}
 // Build the request body in ai_req_buf from ai_user_buf.
 // The API key is deliberately NOT in here (header only).
+// No provider streams in the native IDE (blocking curl), so
+// Gemini uses :generateContent, not :streamGenerateContent.
 fn build_ai_request() {
+  if ai_provider == 4 {
+    n := append_to(ai_req_buf, 0,
+      "{\"systemInstruction\":{\"parts\":[{\"text\":\"")
+    n = json_escape_to(ai_req_buf, n, ai_system_prompt())
+    n = append_to(ai_req_buf, n, "\"}]},\"contents\":[")
+    if ai_include_last && ai_last_q_len > 0 &&
+       ai_last_a_len > 0 {
+      n = append_gemini_msg(n, "user",
+                     sub(ai_last_q_buf, 0, ai_last_q_len))
+      n = append_to(ai_req_buf, n, ",")
+      n = append_gemini_msg(n, "model",
+                     sub(ai_last_a_buf, 0, ai_last_a_len))
+      n = append_to(ai_req_buf, n, ",")
+    }
+    n = append_gemini_msg(n, "user",
+                   sub(ai_user_buf, 0, ai_user_len))
+    n = append_to(ai_req_buf, n,
+      "],\"generationConfig\":{\"maxOutputTokens\":2048}}")
+    ai_req_len = n
+    ret
+  }
   n := append_to(ai_req_buf, 0, "{\"model\":\"")
   n = json_escape_to(ai_req_buf, n, ai_effective_model())
   if ai_provider == 1 {
@@ -2367,7 +2431,15 @@ fn build_curl_config() -> i64 {
     n = append_to(ai_cfgfile_buf, n,
       "header = \"anthropic-version: 2023-06-01\"\n")
   }
-  if ai_provider == 2 ||
+  if ai_provider == 4 {
+    // Key in the header only, never in the URL.
+    n = append_to(ai_cfgfile_buf, n,
+                  "header = \"x-goog-api-key: ")
+    n = append_cfg_escaped(ai_cfgfile_buf, n,
+                           sub(ai_key_buf, 0, ai_key_len))
+    n = append_to(ai_cfgfile_buf, n, "\"\n")
+  }
+  if ai_provider == 2 || ai_provider == 5 ||
      (ai_provider == 3 && ai_key_len > 0) {
     n = append_to(ai_cfgfile_buf, n,
                   "header = \"Authorization: Bearer ")
@@ -2515,13 +2587,31 @@ fn extract_field(key:[]u8, from:i64, out:i64) -> i64 {
 // Sets ai_extract_ok. Error shapes are only consulted when
 // no success field was found, so a reply that merely
 // mentions "error" is not mistaken for a failure.
+fn contains_range(buf:[]u8, lo:i64, hi:i64,
+                  needle:[]u8) -> bool {
+  if hi > len(buf) { hi = len(buf) }
+  if lo < 0 { lo = 0 }
+  if len(needle) == 0 || hi - lo < len(needle) {
+    ret false
+  }
+  for i in lo..hi - len(needle) + 1 {
+    ok := true
+    for j in 0..len(needle) {
+      if buf[i + j] != needle[j] { ok = false }
+    }
+    if ok { ret true }
+  }
+  ret false
+}
 fn ai_extract(buf:[]u8, n:i64, provider:i64, dst:[]u8) -> i64 {
   ai_extract_ok = false
   json_src = buf
   json_src_len = n
   json_dst = dst
-  if provider == 1 {
+  if provider == 1 || provider == 4 {
     // Anthropic: concatenate every content text block.
+    // Gemini: candidates[].content.parts[] text, skipping
+    // thought parts ({"thought":true,...} either side of text).
     out := 0
     from := 0
     for from < n {
@@ -2533,13 +2623,39 @@ fn ai_extract(buf:[]u8, n:i64, provider:i64, dst:[]u8) -> i64 {
       i += 1
       for i < n && buf[i] == ' ' { i += 1 }
       if i < n && buf[i] == 34 {
+        saved := out
         out = parse_json_str(i, out)
         from = json_end
+        if provider == 4 {
+          lo := pos
+          for lo > 0 && buf[lo] != '{' { lo -= 1 }
+          hi := json_end
+          for hi < n && buf[hi] != '}' { hi += 1 }
+          if contains_range(buf, lo, hi, "\"thought\":true") ||
+             contains_range(buf, lo, hi, "\"thought\": true") {
+            out = saved
+          }
+        }
       } else {
         from = pos + 6
       }
     }
     if out > 0 { ai_extract_ok = true; ret out }
+    if provider == 4 {
+      // Prompt blocked: no candidate, promptFeedback instead.
+      bpos := find_sub(buf, n, "\"blockReason\"", 0)
+      if bpos >= 0 {
+        out = append_to(dst, 0,
+          "AI error: Google Gemini blocked that prompt (")
+        msg := extract_field("\"blockReason\"", bpos, out)
+        if msg > out {
+          ret append_to(dst, msg,
+                        "). Reword it and try again.")
+        }
+        ret append_to(dst, out,
+                      "blocked). Reword it and try again.")
+      }
+    }
   } else {
     out := extract_field("\"content\"", 0, 0)
     if out > 0 { ai_extract_ok = true; ret out }
@@ -2549,7 +2665,7 @@ fn ai_extract(buf:[]u8, n:i64, provider:i64, dst:[]u8) -> i64 {
     }
   }
   // Error shapes: {"error":{"message":"..."}} (Anthropic /
-  // OpenAI) and {"error":"..."} (Ollama).
+  // OpenAI / Gemini) and {"error":"..."} (Ollama).
   pos := find_sub(buf, n, "\"error\"", 0)
   if pos >= 0 {
     i := pos + 7
@@ -2558,6 +2674,22 @@ fn ai_extract(buf:[]u8, n:i64, provider:i64, dst:[]u8) -> i64 {
       i += 1
       for i < n && buf[i] == ' ' { i += 1 }
       out := append_to(dst, 0, "AI error: ")
+      if provider == 4 {
+        // Plain words first; provider message still follows.
+        if contains(buf, n, "API key not valid") ||
+           contains(buf, n, "API_KEY_INVALID") {
+          out = append_to(dst, out,
+            "that API key was rejected by Google Gemini - check TOK_AI_KEY (a Gemini key from Google AI Studio). ")
+        } else if contains(buf, n, "RESOURCE_EXHAUSTED") ||
+                  contains(buf, n, "quota") {
+          out = append_to(dst, out,
+            "Google Gemini rate limit / quota reached - wait a bit or check your plan. ")
+        } else if contains(buf, n, "is not found") ||
+                  contains(buf, n, "not supported") {
+          out = append_to(dst, out,
+            "that model was not found for your key - check TOK_AI_MODEL. ")
+        }
+      }
       if i < n && buf[i] == 34 {
         ret parse_json_str(i, out)
       }
@@ -3360,6 +3492,126 @@ fn selftest() -> i64 !io {
   cn = build_curl_config()
   check("ai-curl-config-key-in-header-file",
         contains(ai_cfgfile_buf, cn, "x-api-key: SECRETKEY123"))
+  // ----- AI: Gemini extract / request / curl config -----
+  gem := "{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"thinking\",\"thought\":true},{\"thought\":true,\"text\":\"secret\"},{\"text\":\"he\"},{\"text\":\"llo\"}]},\"finishReason\":\"STOP\"}]}"
+  xn = ai_extract(gem, len(gem), 4, ai_text_buf)
+  check("ai-extract-gemini-thought-skipped",
+        ai_extract_ok && buf_eq(ai_text_buf, xn, "hello"))
+  gem2 := "{\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}"
+  xn = ai_extract(gem2, len(gem2), 4, ai_text_buf)
+  check("ai-extract-gemini-blocked", !ai_extract_ok &&
+        contains(ai_text_buf, xn, "blocked that prompt") &&
+        contains(ai_text_buf, xn, "SAFETY"))
+  gem3 := "{\"error\":{\"code\":400,\"message\":\"API key not valid. Please pass a valid API key.\",\"status\":\"INVALID_ARGUMENT\"}}"
+  xn = ai_extract(gem3, len(gem3), 4, ai_text_buf)
+  check("ai-extract-gemini-bad-key", !ai_extract_ok &&
+        contains(ai_text_buf, xn, "key was rejected") &&
+        contains(ai_text_buf, xn, "API key not valid"))
+  gem4 := "{\"error\":{\"code\":429,\"message\":\"quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\"}}"
+  xn = ai_extract(gem4, len(gem4), 4, ai_text_buf)
+  check("ai-extract-gemini-quota", !ai_extract_ok &&
+        contains(ai_text_buf, xn, "rate limit / quota"))
+  parse_ai_config("provider=gemini\nkey=AIza-test\n",
+                  len("provider=gemini\nkey=AIza-test\n"))
+  ai_model_len = 0
+  ai_url_len = 0
+  check("ai-config-gemini", ai_provider == 4 &&
+        ai_configured() &&
+        buf_eq(ai_effective_model(),
+               len(ai_effective_model()),
+               "gemini-2.5-flash") &&
+        contains(ai_effective_url(),
+                 len(ai_effective_url()),
+                 "v1beta/models/gemini-2.5-flash:generateContent") &&
+        !contains(ai_effective_url(),
+                  len(ai_effective_url()), "AIza-test"))
+  set_ai_field(1, "SECRETKEY123")
+  ai_user_len = copy_to(ai_user_buf, "hello gemini")
+  ai_include_last = true
+  ai_last_q_len = copy_to(ai_last_q_buf, "earlier q")
+  ai_last_a_len = copy_to(ai_last_a_buf, "earlier a")
+  build_ai_request()
+  check("ai-request-gemini-shape",
+        contains(ai_req_buf, ai_req_len,
+                 "\"systemInstruction\"") &&
+        contains(ai_req_buf, ai_req_len, "\"contents\"") &&
+        contains(ai_req_buf, ai_req_len,
+                 "\"role\":\"model\"") &&
+        contains(ai_req_buf, ai_req_len,
+                 "\"maxOutputTokens\":2048") &&
+        contains(ai_req_buf, ai_req_len, "hello gemini") &&
+        !contains(ai_req_buf, ai_req_len, "SECRETKEY123") &&
+        !contains(ai_req_buf, ai_req_len, "gemini-2.5-flash"))
+  cn = build_curl_config()
+  check("ai-curl-config-gemini-header",
+        contains(ai_cfgfile_buf, cn,
+                 "x-goog-api-key: SECRETKEY123") &&
+        contains(ai_cfgfile_buf, cn,
+                 "models/gemini-2.5-flash:generateContent") &&
+        !contains(ai_cfgfile_buf, cn, "?key=") &&
+        !contains(ai_cfgfile_buf, cn, "Authorization"))
+  // ----- AI: DeepSeek provider + model presets -----
+  parse_ai_config("provider=deepseek\nkey=sk-ds-test\n",
+                  len("provider=deepseek\nkey=sk-ds-test\n"))
+  ai_model_len = 0
+  ai_url_len = 0
+  check("ai-config-deepseek", ai_provider == 5 &&
+        ai_configured() &&
+        buf_eq(ai_effective_model(),
+               len(ai_effective_model()),
+               "deepseek-flash") &&
+        buf_eq(ai_effective_url(),
+               len(ai_effective_url()),
+               "https://api.deepseek.com/chat/completions"))
+  set_ai_field(1, "SECRETKEY123")
+  ai_user_len = copy_to(ai_user_buf, "hello deepseek")
+  ai_include_last = false
+  build_ai_request()
+  check("ai-request-deepseek-shape",
+        contains(ai_req_buf, ai_req_len,
+                 "\"model\":\"deepseek-flash\"") &&
+        contains(ai_req_buf, ai_req_len, "\"role\":\"system\"") &&
+        contains(ai_req_buf, ai_req_len, "hello deepseek") &&
+        !contains(ai_req_buf, ai_req_len, "SECRETKEY123"))
+  cn = build_curl_config()
+  check("ai-curl-config-deepseek-header",
+        contains(ai_cfgfile_buf, cn,
+                 "api.deepseek.com/chat/completions") &&
+        contains(ai_cfgfile_buf, cn,
+                 "Authorization: Bearer SECRETKEY123") &&
+        !contains(ai_cfgfile_buf, cn, "x-api-key"))
+  ds := "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ds hi\"}}]}"
+  xn = ai_extract(ds, len(ds), 5, ai_text_buf)
+  check("ai-extract-deepseek", ai_extract_ok &&
+        buf_eq(ai_text_buf, xn, "ds hi"))
+  // Presets are provider + TOK_AI_MODEL pairs (standard IDs).
+  set_ai_field(0, "anthropic")
+  set_ai_field(2, "claude-opus-5-5")
+  check("ai-preset-opus",
+        buf_eq(ai_effective_model(),
+               len(ai_effective_model()), "claude-opus-5-5"))
+  set_ai_field(2, "claude-fable-5-2")
+  check("ai-preset-fable",
+        buf_eq(ai_effective_model(),
+               len(ai_effective_model()), "claude-fable-5-2"))
+  set_ai_field(0, "openai")
+  set_ai_field(2, "gpt-6.2-sol")
+  ai_url_len = 0
+  check("ai-preset-sol",
+        buf_eq(ai_effective_model(),
+               len(ai_effective_model()), "gpt-6.2-sol") &&
+        contains(ai_effective_url(),
+                 len(ai_effective_url()),
+                 "api.openai.com/v1/chat/completions"))
+  set_ai_field(0, "gemini")
+  set_ai_field(2, "gemini-4-neon")
+  check("ai-preset-neon",
+        contains(ai_effective_url(),
+                 len(ai_effective_url()),
+                 "models/gemini-4-neon:generateContent"))
+  ai_model_len = 0
+  ai_url_len = 0
+  ai_include_last = false
   // ----- AI: preview insert / replace / dismiss -----
   text_len = copy_to(text, "ab\n")
   cursor = 2
