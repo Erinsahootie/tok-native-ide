@@ -69,16 +69,43 @@ only for comments and line numbers). No menu bar, no hamburger.
   for an example (so Save never silently writes `hello.tok`)
   and prefilled only with a real opened/saved path. Success
   and failure both name the full path in the status bar.
-- Keys: typing, arrows, Home/End, PgUp/PgDn, Tab = two spaces,
-  Ctrl+R run, Ctrl+I AI panel, Esc closes it, Ctrl+Q quit.
+- Editor basics: selection (anchor+cursor, highlighted
+  `#434343`) by dragging, double-click word, Shift+arrows/
+  Home/End/PgUp/PgDn, Ctrl+A; typing/Backspace/Delete
+  replace the selection; Tab/Shift+Tab indents/outdents a
+  multi-line selection. Undo/redo is a ring of 512 deltas
+  (Ctrl+Z, Ctrl+Y / Ctrl+Shift+Z) with typing, backspace and
+  delete runs coalesced into one step; edits bigger than a
+  2 KiB delta slot (big paste, AI Replace) chunk into
+  several exact deltas. Loading an example/file starts a
+  fresh history; the dirty `*` clears when you undo back to
+  the saved state.
+- Clipboard is real X `CLIPBOARD` selection ownership:
+  Ctrl+C/X copy/cut (the IDE owns the selection and serves
+  `UTF8_STRING`/`STRING`/`TARGETS` to other apps), Ctrl+V
+  pastes asynchronously via `SelectionNotify` (with a
+  plain-STRING retry), Shift+Insert / Ctrl+Insert /
+  Shift+Delete also work. Every copy/cut/paste reports its
+  result or reason in the status bar — no silent nothings.
+- F12 go-to-definition (Alt+Left / Shift+F12 back) uses an
+  in-IDE index over the current buffer — `fn`/`struct`/
+  `enum` definitions, `name :=` fallback — rather than
+  shelling out to tokindex, which needs a sibling tok-tools
+  checkout and a saved file; the buffer here may be an
+  unsaved example. Not-found and already-there both say so.
+- Keys: typing, arrows, Home/End, PgUp/PgDn (Ctrl+arrows
+  jump words, Ctrl+Home/End file ends), Tab = two spaces,
+  Ctrl+R run, Ctrl+I AI panel, Esc closes it / clears the
+  selection, Ctrl+Q quit.
   Mouse: click examples, buttons and editor (places the
-  cursor); wheel scrolls the pane under the pointer. Window
+  cursor, Shift+click extends), drag to select, double-click
+  a word; wheel scrolls the pane under the pointer. Window
   is resizable; drawing is double-buffered through an X pixmap.
 
 ## AI panel (bring your own key, or local Ollama)
 
 **AI** button / Ctrl+I opens a right-side panel: **Ask**
-(question, current file sent as context, last exchange kept),
+(question, packed context — see below — last exchange kept),
 **Generate** (describe code, preview, Insert at cursor or
 Replace), **Explain** (current file), **Fix error** (code +
 last Run output; proposed fix is previewed — Replace to
@@ -108,6 +135,19 @@ TOK_AI_PROVIDER=ollama TOK_AI_MODEL=llama3.1 ./tok-ide
 key — config lives outside the repo, and the key is sent only
 as a header, never in the request body.
 
+Packed context (Ask/Generate): a tokpack-style pack built
+in-IDE over the current buffer, for the same reason F12
+does not shell out to tokindex (sibling checkout + saved
+file assumed; the buffer may be unsaved). Files up to
+16 KiB go whole. Larger files send a definitions index
+(every top-level signature) plus the relevant bodies: the
+definition containing the cursor, definitions named in the
+question, and definitions the containing one calls (one
+hop), plus any selected text — labelled as packed, with
+omitted bodies listed by signature. Explain and Fix error
+still send the whole file (Fix must return a complete
+corrected file).
+
 How it works, plainly: the IDE builds the JSON request in Tok
 (system prompt condensed from `tok-lang/book/Tok-for-AI.md`),
 writes it to `/tmp/tok-ide-ai-req.json`, and runs `curl`
@@ -128,8 +168,12 @@ which is also how the transport is mock-tested without a key.
 - X11/XWayland only; assumes a 24-bit TrueColor visual (pixel
   values are `0xRRGGBB` directly) and the X `fixed` font
   (falls back to the GC default font if `fixed` is missing).
-- ASCII typing only; no text selection, clipboard, undo, or
-  find/replace. One buffer, no tabs.
+- ASCII typing only; no find/replace yet. One buffer, no
+  tabs. Clipboard is text-only `CLIPBOARD` (no PRIMARY /
+  middle-click selection, no images); if another app takes
+  the clipboard, the IDE's copy is gone with it, as X
+  selections work. Undo history is 512 deltas; indenting a
+  selection is one delta per line.
 - Buffer caps: editor 256 KiB, output 64 KiB, assembly 1 MiB
   (truncated for display, never for compilation).
 - AI: one blocking curl call at a time (60s cap, IDE frozen
@@ -158,11 +202,16 @@ Wayland/XWayland session still needs eyes on it:
 ```sh
 cd tok-native-ide   # sibling of tok-lang/
 ./build.sh --selfhost
-./tok-ide --selftest        # expect: selftest: all passed
+./tok-ide --selftest        # expect: 113 PASS, selftest: all passed
 ./tok-ide                   # window opens, Pluto colours
 ```
 
-Then verify: Ctrl+I opens the AI panel (setup text with no
+Then verify: drag-select some code (highlight `#434343`,
+status shows `sel N`), Ctrl+C and paste into another app,
+copy text in another app and Ctrl+V it in, Ctrl+Z/Ctrl+Y
+undo/redo a typed run and a paste, double-click a word,
+Shift+arrows + type to replace, F12 on a `fib(...)` call
+jumps to its definition and Alt+Left returns; Ctrl+I opens the AI panel (setup text with no
 key; with `TOK_AI_PROVIDER=ollama` and Ollama running, Ask a
 question and Generate something, Insert it, Run it); type in
 the editor (cursor, highlighting update);

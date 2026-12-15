@@ -8,7 +8,8 @@ Build: `./build.sh` (needs python3, clang, ld, libX11, sibling
 `../tok-lang`), or `./build.sh --selfhost` to compile it with
 the self-hosted Tok compiler. Run `./tok-ide`;
 `./tok-ide --selftest` for headless checks. Editor with
-highlighting, examples rail, Run, Output/Assembly panes
+highlighting, selection, undo/redo, X clipboard, F12
+go-to-definition, examples rail, Run, Output/Assembly panes
 (RISC-V/x86-64, opt/no-opt), token counter, Open/Save dialog.
 
 Tok language, books, and AI tools (tokpack/tokindex/tokdigest +
