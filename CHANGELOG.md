@@ -5,6 +5,17 @@ minor = feature stage, major = breaking), one version across
 the whole Tok family, recorded in `VERSION`. Full family
 changelog: tok-lang `CHANGELOG.md`.
 
+## Unreleased
+
+- Shortcut hints pinned to the bottom of the left rail
+  (Erin design), divider above them; examples get the space
+  above and scroll (wheel + scrollbar) if they overflow.
+  Selftest 144 PASS; Xvfb proof at 900px and 360px heights.
+- Examples rail restored to all nine tok-lang examples:
+  `structs` back (Erin on-box regression), `errors` and
+  `floats` added, embedded and Run-proven. Regression
+  selftest checks assert each is present. Selftest 135 PASS.
+
 ## 0.2.0 — 2026-12-15
 
 - DeepSeek AI provider (`TOK_AI_PROVIDER=deepseek`,
@@ -27,3 +38,9 @@ changelog: tok-lang `CHANGELOG.md`.
 
 First packaged release, as part of the unified `tok` package.
 See tok-lang `CHANGELOG.md` for the family entry.
+
+### Fixed (unreleased)
+- Examples rail scrolls: wheel over the rail, visible scrollbar
+  with click-to-jump thumb track, shortcut hints reachable below
+  the fold; all nine examples reachable at small window heights.
+  `TOK_IDE_H` overrides window height for small-screen proof.

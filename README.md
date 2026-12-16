@@ -50,7 +50,7 @@ only for comments and line numbers). No menu bar, no hamburger.
 - Editor with Tok syntax highlighting (keywords/builtins accent,
   types/strings/numbers secondary, comments muted), line
   numbers, cursor, scrolling.
-- The six examples (`hello fib fizzbuzz primes strings bench`)
+- The nine examples (`hello fib fizzbuzz primes strings structs errors floats bench`)
   embedded in the left rail; click to load.
 - **Run** — compiles the buffer for x86-64 with `tokc.py`,
   links (adding `--link X11` if the source uses `extern fn`),

@@ -12,7 +12,7 @@
 // Layout (Pluto colours, less is better, no menu bar/hamburger):
 //   top bar    title, Run / Asm / target / opt / Open / Save /
 //              AI, token counter
-//   left rail  the six examples
+//   left rail  the nine examples
 //   centre     editor with syntax highlighting + line numbers
 //   bottom     Output pane | Assembly pane
 //   right      AI panel (Ctrl+I / AI button): Ask, Generate,
@@ -136,6 +136,7 @@ cursor := 0
 scroll_line := 0
 dirty := false
 cur_example := 0
+rail_scroll := 0  // examples rail scroll offset (px)
 // Selection: anchor + cursor are the two ends; anchor -1 =
 // no selection (anchor == cursor is an empty selection, kept
 // so Shift+arrow after a click extends from the click).
@@ -378,6 +379,9 @@ fn example_name(i:i64) -> []u8 {
   if i == 2 { ret "fizzbuzz" }
   if i == 3 { ret "primes" }
   if i == 4 { ret "strings" }
+  if i == 5 { ret "structs" }
+  if i == 6 { ret "errors" }
+  if i == 7 { ret "floats" }
   ret "bench"
 }
 fn example_src(i:i64) -> []u8 {
@@ -386,7 +390,10 @@ fn example_src(i:i64) -> []u8 {
   if i == 2 { ret "// fizzbuzz.tok - conditionals and modulo\nfn main() !io {\n  for i in 1..16 {\n    if i % 15 == 0 { print(\"FizzBuzz\\n\") }\n    else if i % 3 == 0 { print(\"Fizz\\n\") }\n    else if i % 5 == 0 { print(\"Buzz\\n\") }\n    else { print(i); print(\"\\n\") }\n  }\n}\n" }
   if i == 3 { ret "// primes.tok - nested loops, break, bool\nfn is_prime(n:i64) -> bool {\n  if n < 2 { ret false }\n  d := 2\n  for d * d <= n {\n    if n % d == 0 { ret false }\n    d += 1\n  }\n  ret true\n}\nfn main() !io {\n  count := 0\n  for n in 2..50 {\n    if is_prime(n) {\n      print(n)\n      print(\" \")\n      count += 1\n    }\n  }\n  print(\"\\ncount=\")\n  print(count)\n  print(\"\\n\")\n}\n" }
   if i == 4 { ret "// strings.tok - []u8 manipulation, arena alloc, mutation\nfn count_vowels(s:[]u8) -> i64 {\n  n := 0\n  for c in s {\n    if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {\n      n += 1\n    }\n  }\n  ret n\n}\nfn main() !io {\n  word := \"assembly\"\n  print(word)\n  print(\" len=\")\n  print(len(word))\n  print(\" vowels=\")\n  print(count_vowels(word))\n  print(\"\\nreversed=\")\n  rev := alloc(u8, len(word))\n  i := 0\n  for i < len(word) {\n    rev[i] = word[len(word) - 1 - i]\n    i += 1\n  }\n  print(rev)\n  print(\"\\n\")\n}\n" }
-  if i == 5 { ret "// bench.tok - hot loop: register locals + strength reduction matter here\nfn main() !io {\n  xs := alloc(i64, 1024)\n  for i in 0..len(xs) { xs[i] = i * 8 }\n  total := 0\n  for round in 0..200000 {\n    for i in 0..len(xs) {\n      total += xs[i]\n    }\n  }\n  print(total)\n  print(\"\\n\")\n}\n" }
+  if i == 5 { ret "// structs.tok - structs, enums and match\nstruct Point { x:i64, y:i64 }\nstruct Named { name:[]u8, at:Point }\nenum Shape { Circle(i64), Rect(Point), Empty }\n\nfn area(s:Shape) -> i64 {\n  ret match s {\n    Circle(r) => r * r,\n    Rect(p) => p.x * p.y,\n    Empty => 0\n  }\n}\n\nfn main() !io {\n  home := Named{name:\"home\", at:Point{x:3, y:4}}\n  print(home.name); print(\" \")\n  print(home.at.x + home.at.y); print(\" \")\n  shapes := alloc(Shape, 3)\n  shapes[0] = Shape.Circle(3)\n  shapes[1] = Shape.Rect(home.at)\n  shapes[2] = Shape.Empty\n  total := 0\n  for s in shapes { total += area(s) }\n  print(total); print(\"\\n\")\n}\n" }
+  if i == 6 { ret "// Error values: !T is Ok(T) or Err(i64 code). ok/err construct\n// in a !T context, match handles both arms exhaustively, and\n// expr? propagates Err from the enclosing !T function.\nfn div(a:i64, b:i64) -> !i64 {\n  if b == 0 { ret err(1) }\n  ret ok(a / b)\n}\nfn calc() -> !i64 {\n  x := div(20, 2)?\n  y := div(x, 5)?\n  ret ok(y + 100)\n}\nfn load() -> !i64 !io {\n  data := tryreadfile(\"../tok-lang/examples/hello.tok\")?\n  ret ok(len(data))\n}\nfn main() !io {\n  print(match calc() { Ok(v) => v, Err(e) => 0 - e })\n  print(\" \")\n  print(match div(1, 0) { Ok(v) => v, Err(e) => e })\n  print(\" \")\n  print(match load() { Ok(n) => n, Err(e) => 0 - e })\n  print(\" \")\n  print(match tryreadfile(\"nope-xyz.txt\") {\n    Ok(d) => len(d), Err(e) => e\n  })\n  print(\"\\n\")\n}\n" }
+  if i == 7 { ret "// f64: IEEE-754 double, hardware FP on every target.\n// Literals 1.5 / 1e10, int literals adapt in f64 context,\n// conversions explicit, x/0.0 is inf (never a trap).\nfn area(r:f64) -> f64 { ret 3.141592653589793 * r * r }\nfn main() !io {\n  print(1.5 + 2.25); print(\" \")\n  print(area(2)); print(\" \")\n  print(0.1 + 0.2); print(\" \")\n  print(10.0 / 3.0); print(\" \")\n  print(i64(9.99)); print(\" \")\n  print(f64(7) / 2); print(\" \")\n  print(1.0 / 0.0); print(\" \")\n  print(-0.0); print(\" \")\n  print(1.5e20); print(\" \")\n  xs := [1.5, 2.5, 3.0]\n  s := 0.0\n  for x in xs { s += x }\n  print(s); print(\"\\n\")\n}\n" }
+  if i == 8 { ret "// bench.tok - hot loop: register locals + strength reduction matter here\nfn main() !io {\n  xs := alloc(i64, 1024)\n  for i in 0..len(xs) { xs[i] = i * 8 }\n  total := 0\n  for round in 0..200000 {\n    for i in 0..len(xs) {\n      total += xs[i]\n    }\n  }\n  print(total)\n  print(\"\\n\")\n}\n" }
   ret ""
 }
 fn load_example(i:i64) {
@@ -1246,6 +1253,52 @@ fn rail_row_y(i:i64) -> i64 {
 fn rail_highlight_y(i:i64) -> i64 {
   ret rail_row_y(i) - font_ascent - 5
 }
+// Erin design: shortcut hints pinned to the bottom of the
+// left rail; examples get the space above and scroll if they
+// overflow it. rail_scroll is a pixel offset, clamped.
+fn keys_first_y() -> i64 {
+  // baseline of first shortcut line; last line sits just
+  // above the status bar at any window height
+  ret win_h - status_h() - font_descent - 8 - 6 * line_h
+}
+fn keys_top() -> i64 {
+  ret keys_first_y() - font_ascent - 6
+}
+fn rail_view_top() -> i64 {
+  ret rail_heading_y() + font_descent + 4
+}
+fn rail_view_h() -> i64 {
+  h := keys_top() - rail_view_top()
+  if h < rail_row_h() { ret rail_row_h() }
+  ret h
+}
+fn rail_content_h() -> i64 {
+  // 9 example rows only; shortcuts are pinned, not scrolled
+  ret 9 * rail_row_h() + 8
+}
+fn rail_max_scroll() -> i64 {
+  m := rail_content_h() - rail_view_h()
+  if m < 0 { ret 0 }
+  ret m
+}
+fn rail_clamp() {
+  if rail_scroll < 0 { rail_scroll = 0 }
+  if rail_scroll > rail_max_scroll() {
+    rail_scroll = rail_max_scroll()
+  }
+}
+fn rail_wheel(delta:i64) {
+  rail_scroll -= delta * line_h
+  rail_clamp()
+}
+fn rail_row_top(i:i64) -> i64 {
+  ret rail_highlight_y(i) - rail_scroll
+}
+fn rail_row_visible(i:i64) -> bool {
+  t := rail_row_top(i)
+  ret t + rail_row_h() - 4 > rail_view_top() &&
+      t < rail_view_top() + rail_view_h()
+}
 fn editor_x() -> i64 { ret sidebar_w() }
 fn editor_y() -> i64 { ret top_h() }
 fn editor_w() -> i64 { ret win_w - sidebar_w() - ai_panel_w() }
@@ -1394,24 +1447,48 @@ fn draw() !io {
   // left rail: examples
   fill(0, top_h(), sidebar_w(), win_h - top_h(), C_BG)
   draw_str(14, rail_heading_y(), "Examples", C_SECOND)
-  for i in 0..6 {
-    ey := rail_row_y(i)
-    if i == cur_example && !dirty {
-      fill(8, rail_highlight_y(i), sidebar_w() - 16,
-           rail_row_h() - 4, C_HOVER)
-      fill(8, rail_highlight_y(i), 3, rail_row_h() - 4, C_ACCENT)
+  rail_clamp()
+  for i in 0..9 {
+    if rail_row_visible(i) {
+      ey := rail_row_y(i) - rail_scroll
+      if i == cur_example && !dirty {
+        fill(8, rail_row_top(i), sidebar_w() - 24,
+             rail_row_h() - 4, C_HOVER)
+        fill(8, rail_row_top(i), 3, rail_row_h() - 4, C_ACCENT)
+      }
+      draw_str(20, ey, example_name(i), C_WHITE)
     }
-    draw_str(20, ey, example_name(i), C_WHITE)
   }
-  keys_y := rail_row_y(5) + rail_row_h() + line_h
-  draw_str(14, keys_y, "Ctrl+R run", C_MUTED)
-  draw_str(14, keys_y + line_h, "Ctrl+S save", C_MUTED)
-  draw_str(14, keys_y + 2 * line_h, "Ctrl+O open", C_MUTED)
-  draw_str(14, keys_y + 3 * line_h, "Ctrl+I ai", C_MUTED)
-  draw_str(14, keys_y + 4 * line_h, "Ctrl+Z undo", C_MUTED)
-  draw_str(14, keys_y + 5 * line_h, "Ctrl+C/V copy/paste",
-           C_MUTED)
-  draw_str(14, keys_y + 6 * line_h, "F12 definition", C_MUTED)
+  // shortcuts pinned to rail bottom, divider above them
+  fill(8, keys_top(), sidebar_w() - 24, 1, C_HOVER)
+  keys_y := keys_first_y()
+  for k in 0..7 {
+    ky := keys_y + k * line_h
+    if ky > rail_view_top() {
+      if k == 0 { draw_str(14, ky, "Ctrl+R run", C_MUTED) }
+      if k == 1 { draw_str(14, ky, "Ctrl+S save", C_MUTED) }
+      if k == 2 { draw_str(14, ky, "Ctrl+O open", C_MUTED) }
+      if k == 3 { draw_str(14, ky, "Ctrl+I ai", C_MUTED) }
+      if k == 4 { draw_str(14, ky, "Ctrl+Z undo", C_MUTED) }
+      if k == 5 {
+        draw_str(14, ky, "Ctrl+C/V copy/paste", C_MUTED)
+      }
+      if k == 6 { draw_str(14, ky, "F12 definition", C_MUTED) }
+    }
+  }
+  // Visible scrollbar when the rail overflows: track + thumb,
+  // click on the track jumps. Wheel over the rail scrolls.
+  if rail_max_scroll() > 0 {
+    track_x := sidebar_w() - 10
+    track_y := rail_view_top()
+    track_h := rail_view_h()
+    fill(track_x, track_y, 5, track_h, C_HOVER)
+    thumb_h := track_h * rail_view_h() / rail_content_h()
+    if thumb_h < 24 { thumb_h = 24 }
+    thumb_y := track_y + (track_h - thumb_h) * rail_scroll /
+               rail_max_scroll()
+    fill(track_x, thumb_y, 5, thumb_h, C_ACCENT)
+  }
   // editor pane
   ex := editor_x()
   ey := editor_y()
@@ -1983,6 +2060,8 @@ fn handle_button(x:i64, y:i64, button:i64, time:i64,
     if ai_open && x >= ai_panel_x() && y >= top_h() {
       ai_scroll -= delta
       if ai_scroll < 0 { ai_scroll = 0 }
+    } else if x < sidebar_w() && y >= top_h() {
+      rail_wheel(delta)
     } else if y >= bottom_y() {
       if x < editor_x() + editor_w() / 2 {
         out_scroll -= delta
@@ -2033,9 +2112,18 @@ fn handle_button(x:i64, y:i64, button:i64, time:i64,
     ret
   }
   if x < sidebar_w() {
-    for i in 0..6 {
-      if y >= rail_highlight_y(i) &&
-         y < rail_highlight_y(i) + rail_row_h() {
+    if rail_max_scroll() > 0 && x >= sidebar_w() - 14 &&
+       y >= rail_view_top() &&
+       y < rail_view_top() + rail_view_h() {
+      rail_scroll = (y - rail_view_top()) *
+                    rail_max_scroll() / rail_view_h()
+      rail_clamp()
+      ret
+    }
+    for i in 0..9 {
+      if rail_row_visible(i) && y >= rail_row_top(i) &&
+         y < rail_row_top(i) + rail_row_h() &&
+         y >= rail_view_top() && y < keys_top() {
         load_example(i)
       }
     }
@@ -3288,10 +3376,70 @@ fn selftest() -> i64 !io {
         count_tokens(src2, len(src2)) == 9)
   check("hello-tokens",
         count_tokens(example_src(0), len(example_src(0))) > 10)
-  for i in 0..6 {
+  for i in 0..9 {
     check("example-has-main",
           contains(example_src(i), len(example_src(i)), "fn main"))
   }
+  // Regression (Erin on-box 2026-12-15): structs vanished
+  // from the rail. Every tok-lang example must be present.
+  check("examples-count-9", slice_eq(example_name(8), "bench"))
+  check("example-structs-present",
+        slice_eq(example_name(5), "structs") &&
+        contains(example_src(5), len(example_src(5)),
+                 "struct Point"))
+  check("example-errors-present",
+        slice_eq(example_name(6), "errors") &&
+        contains(example_src(6), len(example_src(6)), "!i64"))
+  // Rail scroll regression: at small height the rail must
+  // overflow, clamp, wheel, and every example be reachable.
+  save_win_h := win_h
+  win_h = 320
+  rail_scroll = 0
+  check("rail-overflows-small", rail_max_scroll() > 0)
+  rail_wheel(0 - 3)
+  check("rail-wheel-down", rail_scroll > 0)
+  rail_scroll = 99999
+  rail_clamp()
+  check("rail-clamp-max", rail_scroll == rail_max_scroll())
+  rail_wheel(999)
+  check("rail-clamp-min", rail_scroll == 0)
+  reach := true
+  for i in 0..9 {
+    ok_i := false
+    sc := 0
+    for sc <= rail_max_scroll() {
+      rail_scroll = sc
+      if rail_row_visible(i) { ok_i = true }
+      sc += 4
+    }
+    rail_scroll = rail_max_scroll()
+    if rail_row_visible(i) { ok_i = true }
+    if !ok_i { reach = false }
+  }
+  check("rail-all-9-reachable-small", reach)
+  win_h = 900
+  rail_scroll = 0
+  check("rail-no-overflow-tall", rail_max_scroll() == 0)
+  // Shortcuts pinned to rail bottom (Erin design): last
+  // line just above status bar, examples area ends above
+  // the shortcut block, and pinning tracks window height.
+  check("shortcuts-pinned-bottom",
+        keys_first_y() + 6 * line_h + font_descent <
+          win_h - status_h() &&
+        keys_first_y() + 6 * line_h >
+          win_h - status_h() - line_h - 12)
+  check("examples-above-shortcuts",
+        rail_view_top() + rail_view_h() <= keys_top())
+  keys_tall := keys_first_y()
+  win_h = 500
+  check("shortcuts-track-height",
+        keys_first_y() == keys_tall - 400 &&
+        rail_view_top() + rail_view_h() <= keys_top())
+  win_h = save_win_h
+  rail_scroll = 0
+  check("example-floats-present",
+        slice_eq(example_name(7), "floats") &&
+        contains(example_src(7), len(example_src(7)), "f64"))
   scan_run("fn", 0, 2)
   check("highlight-keyword", run_kind == 1 && run_len == 2)
   scan_run("struct", 0, 6)
@@ -4008,6 +4156,19 @@ fn main() -> i64 !io {
       }
     }
     i += 1
+  }
+  // TOK_IDE_H overrides window height (small-screen proof).
+  env_h := getenv("TOK_IDE_H\0")
+  if env_h != 0 {
+    hb := alloc(u8, 16)
+    memcpy(addr(hb), env_h, 15)
+    hv := 0
+    for k in 0..15 {
+      if hb[k] >= '0' && hb[k] <= '9' {
+        hv = hv * 10 + i64(hb[k] - '0')
+      } else { break }
+    }
+    if hv >= 240 && hv <= 4000 { win_h = hv }
   }
   probe_base()
   load_example(0)
