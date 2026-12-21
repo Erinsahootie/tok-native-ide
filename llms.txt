@@ -2,7 +2,8 @@
 
 > Graphical IDE for Tok, written in Tok itself (`ide.tok`, GUI
 > over Xlib via `extern fn` C interop; Wayland through XWayland).
-> Pluto colours, no menu bar. MIT.
+> Bright & Cool colours (Vibrant Blue/Indigo, Violet, Turquoise
+> gradients over cool greys), no menu bar. MIT.
 
 Build: `./build.sh` (needs python3, clang, ld, libX11, sibling
 `../tok-lang`), or `./build.sh --selfhost` to compile it with

@@ -9,7 +9,7 @@
 // there is no native Wayland protocol code here -- that would need
 // callbacks Tok does not have yet. See README.md.
 //
-// Layout (Pluto colours, less is better, no menu bar/hamburger):
+// Layout (Bright & Cool, less is better, no menu bar/hamburger):
 //   top bar    title, Run / Asm / target / opt / Open / Save /
 //              AI, token counter
 //   left rail  the nine examples
@@ -33,7 +33,7 @@
 // Mouse: click examples/buttons/editor, drag to select,
 // double-click selects a word, wheel scrolls panes.
 // Undo is a ring of deltas (typing/backspace/delete runs
-// coalesce); selection is anchor+cursor highlighted #434343;
+// coalesce); selection is anchor+cursor, calm indigo highlight;
 // clipboard is real X CLIPBOARD selection ownership. F12 and
 // the AI panel's packed context use an in-IDE index over the
 // current (possibly unsaved) buffer rather than shelling out
@@ -107,14 +107,37 @@ extern fn XSendEvent(dpy:i64, win:i64, propagate:i32,
 extern fn XFree(ptr:i64) -> i32 !io
 
 // ---------------------------------------------------------- state
-// Pluto palette (exact): base, hover/selected, accent, secondary,
-// white. Muted grey is only for comments/line numbers.
-C_BG := 0x2E2E2E
-C_HOVER := 0x434343
-C_ACCENT := 0x3E88FF
-C_SECOND := 0xA1C0EB
-C_WHITE := 0xFFFFFF
-C_MUTED := 0x9A9A9A
+// Bright & Cool palette (Erin, 2026-12-19/21): Vibrant Blue
+// #0339F8, Vibrant Indigo #3C40C6, Violet #8F00FF, Turquoise
+// #40E0D0, indigo depth #4B0082, muted turquoise #2EB8A8 over
+// cool greys #101014-#F4F4F8. Large chrome surfaces use darkened
+// indigo/depth tints so the editor stays the focus; pure palette
+// colours carry the gradients, edges and accents. Selected =
+// calm indigo -> deep violet + turquoise edge (never the bright
+// Vibrant Blue); unselected rail rows = the same gradient
+// darkened; Run/accent = Vibrant Blue -> Violet. Syntax tints
+// are lightened palette colours, readable on the near-black bg.
+C_BG := 0x101014
+C_PANEL := 0x16161F
+C_HOVER := 0x2A2A3C
+C_SELECT := 0x33306E
+C_ACCENT := 0x0339F8
+C_INDIGO := 0x3C40C6
+C_VIOLET := 0x8F00FF
+C_DEPTH := 0x4B0082
+C_TURQ := 0x40E0D0
+C_TURQ_MUTED := 0x2EB8A8
+C_SECOND := 0xB9C2FF
+C_WHITE := 0xF4F4F8
+C_MUTED := 0x9696AC
+C_KEYWORD := 0x7D9BFF
+C_NUMBER := 0xC4A1FF
+C_CHROME_A := 0x1B1B45
+C_CHROME_B := 0x30084F
+C_ROW_A := 0x1E1E42
+C_ROW_B := 0x2A0A48
+C_HEAD_A := 0x26265A
+C_HEAD_B := 0x32094F
 
 dpy := 0
 win := 0
@@ -538,8 +561,10 @@ fn count_tokens(buf:[]u8, n:i64) -> i64 {
   ret count
 }
 fn kind_color(kind:i64) -> i64 {
-  if kind == 1 { ret C_ACCENT }
-  if kind == 2 || kind == 3 || kind == 5 { ret C_SECOND }
+  if kind == 1 { ret C_KEYWORD }
+  if kind == 2 { ret C_TURQ_MUTED }
+  if kind == 3 { ret C_NUMBER }
+  if kind == 5 { ret C_TURQ }
   if kind == 4 { ret C_MUTED }
   ret C_WHITE
 }
@@ -1352,6 +1377,28 @@ fn fill(x:i64, y:i64, w:i64, h:i64, color:i64) !io {
   set_fg(color)
   XFillRectangle(dpy, drawable, gc, i32(x), i32(y), i32(w), i32(h))
 }
+// Horizontal gradient: X11 here is XFillRectangle only, so
+// interpolate RGB and fill in ~4px strips. Six args exactly
+// (Tok fn register limit), so no globals needed.
+fn mix_color(c1:i64, c2:i64, num:i64, den:i64) -> i64 {
+  if den <= 0 { ret c1 }
+  r := c1 / 65536 % 256 +
+       (c2 / 65536 % 256 - c1 / 65536 % 256) * num / den
+  g := c1 / 256 % 256 +
+       (c2 / 256 % 256 - c1 / 256 % 256) * num / den
+  b := c1 % 256 + (c2 % 256 - c1 % 256) * num / den
+  ret r * 65536 + g * 256 + b
+}
+fn fill_grad(x:i64, y:i64, w:i64, h:i64, c1:i64, c2:i64) !io {
+  if w <= 0 || h <= 0 { ret }
+  off := 0
+  for off < w {
+    strip := 4
+    if off + strip > w { strip = w - off }
+    fill(x + off, y, strip, h, mix_color(c1, c2, off, w))
+    off += strip
+  }
+}
 fn draw_str(x:i64, y:i64, s:[]u8, color:i64) !io {
   if len(s) == 0 { ret }
   set_fg(color)
@@ -1392,7 +1439,8 @@ fn draw_plain_pane(title:[]u8, buf:[]u8, asm_mode:bool) !io {
   h := pane_h
   n := len(buf)
   scroll := pane_scroll
-  fill(x, y, w, 22, C_HOVER)
+  fill_grad(x, y, w, 22, C_HEAD_A, C_HEAD_B)
+  fill(x, y + 21, w, 1, C_TURQ_MUTED)
   draw_str(x + 10, y + 15, title, C_WHITE)
   visible := (h - 30) / line_h
   if visible < 1 { visible = 1 }
@@ -1406,7 +1454,7 @@ fn draw_plain_pane(title:[]u8, buf:[]u8, asm_mode:bool) !io {
       color := C_WHITE
       if asm_mode && start < i {
         if buf[start] == '#' { color = C_MUTED }
-        else if buf[start] != ' ' { color = C_SECOND }
+        else if buf[start] != ' ' { color = C_TURQ }
       }
       max_chars := (w - 16) / char_w
       shown := i - start
@@ -1423,17 +1471,23 @@ fn draw() !io {
   ensure_cursor_visible(editor_visible())
   fill(0, 0, win_w, win_h, C_BG)
   // top bar
-  fill(0, 0, win_w, top_h(), C_BG)
+  fill_grad(0, 0, win_w, top_h(), C_CHROME_A, C_CHROME_B)
+  fill(0, top_h() - 1, win_w, 1, C_TURQ_MUTED)
   title_y := 8 + (top_h() - 16 + font_ascent - font_descent) / 2
   draw_str(14, title_y, "Tok IDE", C_WHITE)
-  draw_str(14 + 7 * char_w, title_y, " in tok", C_SECOND)
+  draw_str(14 + 7 * char_w, title_y, " in tok", C_TURQ)
   for i in 0..7 {
     bx := btn_x(i)
     bw := btn_w(i)
-    bg := C_HOVER
-    if i == 0 { bg = C_ACCENT }
-    if i == 6 && ai_open { bg = C_ACCENT }
-    fill(bx, 8, bw, top_h() - 16, bg)
+    fill(bx, 8, bw, top_h() - 16, C_HOVER)
+    if i == 0 {
+      fill_grad(bx, 8, bw, top_h() - 16, C_ACCENT, C_VIOLET)
+      fill(bx, top_h() - 10, bw, 2, C_TURQ)
+    }
+    if i == 6 && ai_open {
+      fill_grad(bx, 8, bw, top_h() - 16, C_INDIGO, C_DEPTH)
+      fill(bx, top_h() - 10, bw, 2, C_TURQ)
+    }
     label := btn_label(i)
     lx := bx + (bw - len(label) * char_w) / 2
     draw_str(lx, title_y, label, C_WHITE)
@@ -1441,20 +1495,22 @@ fn draw() !io {
   tokens := count_tokens(text, text_len)
   tx := win_w - 190
   if tx > btn_x(6) + btn_w(6) + 16 {
-    draw_str(tx, title_y, "tokens ", C_SECOND)
+    draw_str(tx, title_y, "tokens ", C_TURQ)
     draw_int(tx + 7 * char_w, title_y, tokens, C_WHITE)
   }
   // left rail: examples
-  fill(0, top_h(), sidebar_w(), win_h - top_h(), C_BG)
-  draw_str(14, rail_heading_y(), "Examples", C_SECOND)
+  fill(0, top_h(), sidebar_w(), win_h - top_h(), C_PANEL)
+  draw_str(14, rail_heading_y(), "Examples", C_TURQ_MUTED)
   rail_clamp()
   for i in 0..9 {
     if rail_row_visible(i) {
       ey := rail_row_y(i) - rail_scroll
+      fill_grad(8, rail_row_top(i), sidebar_w() - 24,
+                rail_row_h() - 4, C_ROW_A, C_ROW_B)
       if i == cur_example && !dirty {
-        fill(8, rail_row_top(i), sidebar_w() - 24,
-             rail_row_h() - 4, C_HOVER)
-        fill(8, rail_row_top(i), 3, rail_row_h() - 4, C_ACCENT)
+        fill_grad(8, rail_row_top(i), sidebar_w() - 24,
+                  rail_row_h() - 4, C_INDIGO, C_DEPTH)
+        fill(8, rail_row_top(i), 3, rail_row_h() - 4, C_TURQ)
       }
       draw_str(20, ey, example_name(i), C_WHITE)
     }
@@ -1487,7 +1543,7 @@ fn draw() !io {
     if thumb_h < 24 { thumb_h = 24 }
     thumb_y := track_y + (track_h - thumb_h) * rail_scroll /
                rail_max_scroll()
-    fill(track_x, thumb_y, 5, thumb_h, C_ACCENT)
+    fill(track_x, thumb_y, 5, thumb_h, C_TURQ)
   }
   // editor pane
   ex := editor_x()
@@ -1505,7 +1561,7 @@ fn draw() !io {
     if line >= scroll_line {
       ly := ey + 8 + font_ascent + drawn * line_h
       draw_int(ex + 8, ly, line + 1, C_MUTED)
-      // Selection highlight (#434343) behind the text.
+      // Selection highlight (calm indigo) behind the text.
       if has_sel() {
         seg_lo := sel_lo()
         if seg_lo < start { seg_lo = start }
@@ -1515,12 +1571,12 @@ fn draw() !io {
           fill(ex + 44 + (seg_lo - start) * char_w,
                ly - font_ascent,
                (seg_hi - seg_lo) * char_w, line_h - 4,
-               C_HOVER)
+               C_SELECT)
         }
         if sel_hi() > i && i < text_len && text[i] == 10 &&
            sel_lo() <= i {
           fill(ex + 44 + (i - start) * char_w,
-               ly - font_ascent, char_w, line_h - 4, C_HOVER)
+               ly - font_ascent, char_w, line_h - 4, C_SELECT)
         }
       }
       draw_code_line(ex + 44, ly, start, i)
@@ -1534,7 +1590,7 @@ fn draw() !io {
   if cline >= 0 && cline < visible {
     cx := ex + 44 + col_of(cursor) * char_w
     cy := ey + 8 + font_ascent + cline * line_h
-    fill(cx, cy - font_ascent, 2, line_h - 4, C_ACCENT)
+    fill(cx, cy - font_ascent, 2, line_h - 4, C_TURQ)
   }
   // bottom panes: output | assembly
   by := bottom_y()
@@ -1561,11 +1617,12 @@ fn draw() !io {
   if ai_open { draw_ai_panel() }
   // status bar (the Open/Save dialog overlays the centre)
   sy := win_h - status_h()
-  fill(0, sy, win_w, status_h(), C_HOVER)
+  fill_grad(0, sy, win_w, status_h(), C_INDIGO, C_DEPTH)
+  fill(0, sy, win_w, 1, C_TURQ)
   base_y := sy + (status_h() + font_ascent - font_descent) / 2
   draw_buf(12, base_y, sub(path_buf, 0, path_len), C_WHITE)
   if dirty {
-    draw_str(12 + path_len * char_w, base_y, " *", C_ACCENT)
+    draw_str(12 + path_len * char_w, base_y, " *", C_TURQ)
   }
   pos := pos_buf
   pn := append_to(pos, 0, "line ")
@@ -1576,8 +1633,8 @@ fn draw() !io {
     pn = append_to(pos, pn, " sel ")
     pn = append_int(pos, pn, sel_hi() - sel_lo())
   }
-  draw_buf(320, base_y, sub(pos, 0, pn), C_SECOND)
-  draw_buf(470, base_y, sub(status_buf, 0, status_len), C_MUTED)
+  draw_buf(320, base_y, sub(pos, 0, pn), C_TURQ)
+  draw_buf(470, base_y, sub(status_buf, 0, status_len), C_SECOND)
   if prompt_mode != 0 { draw_prompt_dialog() }
   if pix != 0 {
     XCopyArea(dpy, pix, win, gc, 0, 0, i32(win_w), i32(win_h), 0, 0)
@@ -1604,7 +1661,7 @@ fn draw_prompt_dialog() !io {
   y := dlg_y()
   w := dlg_w()
   h := dlg_h()
-  fill(x - 2, y - 2, w + 4, h + 4, C_ACCENT)
+  fill_grad(x - 2, y - 2, w + 4, h + 4, C_INDIGO, C_VIOLET)
   fill(x, y, w, h, C_BG)
   title := "Open file"
   if prompt_mode == 2 { title = "Save file" }
@@ -1632,7 +1689,7 @@ fn draw_prompt_dialog() !io {
              sub(prompt_buf, start, prompt_len), C_WHITE)
     cx := x + 28 + (prompt_cursor - start) * char_w
     if prompt_cursor >= start {
-      fill(cx, fy + 5, 2, line_h + 2, C_ACCENT)
+      fill(cx, fy + 5, 2, line_h + 2, C_TURQ)
     }
   }
   hint_y := fy + line_h + 12 + line_h
@@ -1647,7 +1704,9 @@ fn draw_prompt_dialog() !io {
   }
   draw_str(x + 20, hint_y + line_h, sub_hint, C_MUTED)
   by := dlg_btn_y()
-  fill(dlg_confirm_x(), by, 100, line_h + 12, C_ACCENT)
+  fill_grad(dlg_confirm_x(), by, 100, line_h + 12,
+            C_ACCENT, C_VIOLET)
+  fill(dlg_confirm_x(), by + line_h + 10, 100, 2, C_TURQ)
   confirm := "Open"
   if prompt_mode == 2 { confirm = "Save" }
   if prompt_mode == 3 { confirm = "Ask" }
@@ -3226,9 +3285,11 @@ fn ai_btn_label(i:i64) -> []u8 {
 }
 fn draw_ai_btn(x:i64, y:i64, w:i64, label:[]u8,
                accent:bool) !io {
-  bg := C_HOVER
-  if accent { bg = C_ACCENT }
-  fill(x, y, w, ai_btn_row_h(), bg)
+  fill(x, y, w, ai_btn_row_h(), C_HOVER)
+  if accent {
+    fill_grad(x, y, w, ai_btn_row_h(), C_ACCENT, C_VIOLET)
+    fill(x, y + ai_btn_row_h() - 2, w, 2, C_TURQ)
+  }
   lx := x + (w - len(label) * char_w) / 2
   if lx < x + 4 { lx = x + 4 }
   ly := y + (ai_btn_row_h() + font_ascent - font_descent) / 2
@@ -3239,9 +3300,10 @@ fn draw_ai_panel() !io {
   pw := ai_panel_w()
   py := top_h()
   ph := win_h - top_h() - status_h()
-  fill(px, py, pw, ph, C_BG)
-  fill(px, py, 2, ph, C_ACCENT)
-  fill(px + 2, py, pw - 2, 22, C_HOVER)
+  fill(px, py, pw, ph, C_PANEL)
+  fill(px, py, 2, ph, C_TURQ)
+  fill_grad(px + 2, py, pw - 2, 22, C_HEAD_A, C_HEAD_B)
+  fill(px + 2, py + 21, pw - 2, 1, C_TURQ_MUTED)
   draw_str(px + 12, py + 15, "AI", C_WHITE)
   draw_str(px + 12 + 3 * char_w, py + 15, "wheel scrolls",
            C_MUTED)
@@ -3456,6 +3518,14 @@ fn selftest() -> i64 !io {
   check("highlight-comment", run_kind == 4 && run_len == 7)
   scan_run("42", 0, 2)
   check("highlight-number", run_kind == 3)
+  check("bright-cool-gradient",
+        mix_color(C_INDIGO, C_DEPTH, 0, 100) == C_INDIGO &&
+        mix_color(C_INDIGO, C_DEPTH, 100, 100) == C_DEPTH &&
+        mix_color(0, 0xFFFFFF, 1, 2) == 0x7F7F7F)
+  check("bright-cool-syntax",
+        kind_color(1) == C_KEYWORD && kind_color(2) == C_TURQ_MUTED &&
+        kind_color(3) == C_NUMBER && kind_color(5) == C_TURQ &&
+        kind_color(4) == C_MUTED)
   // editor ops on a scratch document
   text_len = copy_to(text, "ab\ncd\n")
   cursor = 2
@@ -4123,7 +4193,7 @@ fn main() -> i64 !io {
   i := 1
   for i < nargs() {
     a := arg(i)
-    if slice_eq(a, "--version") { print("tok-ide 0.3.0\n"); ret 0 }
+    if slice_eq(a, "--version") { print("tok-ide 0.3.1\n"); ret 0 }
     else if slice_eq(a, "--selftest") { ret selftest() }
     else if slice_eq(a, "--ai-test") {
       // One headless AI request (mock-server / on-box proof):

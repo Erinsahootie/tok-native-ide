@@ -43,12 +43,21 @@ the captured output / generated `.s` in the bottom panes.
 
 ## What it does
 
-Pluto colours exactly (`#2E2E2E` base, `#434343` hover/selected,
-`#3E88FF` accent, `#A1C0EB` secondary, white text; muted grey
-only for comments and line numbers). No menu bar, no hamburger.
+Bright & Cool (Erin's palette): Vibrant Blue `#0339F8`, Vibrant
+Indigo `#3C40C6`, Violet `#8F00FF`, Turquoise `#40E0D0`, indigo
+depth `#4B0082`, muted turquoise `#2EB8A8` over cool greys
+`#101014`–`#F4F4F8`, smooth horizontal gradients (interpolated
+RGB in ~4px `XFillRectangle` strips — X11 has no gradient fill
+here). Top bar is a dark indigo→depth gradient with a turquoise
+edge; Run and accent buttons run Vibrant Blue→Violet; the
+selected example is calm indigo→deep violet with a turquoise
+edge, unselected examples the same gradient darkened; the status
+bar is indigo→depth with a turquoise top edge. No menu bar, no
+hamburger.
 
-- Editor with Tok syntax highlighting (keywords/builtins accent,
-  types/strings/numbers secondary, comments muted), line
+- Editor with Tok syntax highlighting (keywords a readable
+  Vibrant Blue tint, types turquoise, strings muted turquoise,
+  numbers a violet tint, comments cool grey), line
   numbers, cursor, scrolling.
 - The nine examples (`hello fib fizzbuzz primes strings structs errors floats bench`)
   embedded in the left rail; click to load.
@@ -69,8 +78,8 @@ only for comments and line numbers). No menu bar, no hamburger.
   for an example (so Save never silently writes `hello.tok`)
   and prefilled only with a real opened/saved path. Success
   and failure both name the full path in the status bar.
-- Editor basics: selection (anchor+cursor, highlighted
-  `#434343`) by dragging, double-click word, Shift+arrows/
+- Editor basics: selection (anchor+cursor, calm indigo
+  highlight) by dragging, double-click word, Shift+arrows/
   Home/End/PgUp/PgDn, Ctrl+A; typing/Backspace/Delete
   replace the selection; Tab/Shift+Tab indents/outdents a
   multi-line selection. Undo/redo is a ring of 512 deltas
@@ -231,11 +240,11 @@ Wayland/XWayland session still needs eyes on it:
 ```sh
 cd tok-native-ide   # sibling of tok-lang/
 ./build.sh --selfhost
-./tok-ide --selftest        # expect: 128 PASS, selftest: all passed
-./tok-ide                   # window opens, Pluto colours
+./tok-ide --selftest        # expect: 146 PASS, selftest: all passed
+./tok-ide                   # window opens, Bright & Cool
 ```
 
-Then verify: drag-select some code (highlight `#434343`,
+Then verify: drag-select some code (calm indigo highlight,
 status shows `sel N`), Ctrl+C and paste into another app,
 copy text in another app and Ctrl+V it in, Ctrl+Z/Ctrl+Y
 undo/redo a typed run and a paste, double-click a word,
@@ -255,7 +264,7 @@ MIT licence — see [LICENSE](LICENSE).
 
 ## Version
 
-Current version: **0.3.0** — family-wide semantic versioning by
+Current version: **0.3.1** — family-wide semantic versioning by
 stage/round (patch = small bugfixes, minor = bigger features,
 major =
 breaking), recorded in `VERSION`; see `CHANGELOG.md` and the

@@ -5,6 +5,25 @@ bugfixes, minor = bigger features, major = breaking), family
 version recorded in `VERSION`. Full family changelog:
 tok-lang `CHANGELOG.md`.
 
+## 0.3.1 — 2026-12-21
+
+- Bright & Cool restyle (Erin, 2026-12-21): Vibrant Blue
+  `#0339F8`, Vibrant Indigo `#3C40C6`, Violet `#8F00FF`,
+  Turquoise `#40E0D0`, indigo depth `#4B0082`, muted turquoise
+  `#2EB8A8` over cool greys `#101014`–`#F4F4F8`, replacing the
+  old Pluto greys. New horizontal gradient helper (RGB
+  interpolation, ~4px `XFillRectangle` strips) for the top bar,
+  Run/accent buttons (Vibrant Blue→Violet, turquoise edge),
+  selected example (calm indigo→deep violet, turquoise edge;
+  unselected rows the same gradient darkened), pane/AI headers,
+  dialog border and status bar (indigo→depth, turquoise edge).
+  Syntax colours from the palette, readable on dark: keywords
+  Vibrant Blue tint, types turquoise, strings muted turquoise,
+  numbers violet tint, comments cool grey. Colour only — layout,
+  keys and behaviour unchanged. Selftest 146 PASS (2 new
+  gradient/syntax checks); Xvfb screenshots eyeballed (main +
+  AI panel).
+
 ## 0.3.0 — 2026-12-21
 
 Family minor bump to 0.3.0.
