@@ -3,7 +3,7 @@
 > Graphical IDE for Tok, written in Tok itself (`ide.tok`, GUI
 > over Xlib via `extern fn` C interop; Wayland through XWayland).
 > Bright & Cool colours (Vibrant Blue/Indigo, Violet, Turquoise
-> gradients over cool greys), no menu bar. MIT.
+> gradients over cool greys), no menu bar. MIT. Version 0.4.0.
 
 Build: `./build.sh` (needs python3, clang, ld, libX11, sibling
 `../tok-lang`), or `./build.sh --selfhost` to compile it with
@@ -12,6 +12,10 @@ the self-hosted Tok compiler. Run `./tok-ide`;
 highlighting, selection, undo/redo, X clipboard, F12
 go-to-definition, examples rail, Run, Output/Assembly panes
 (RISC-V/x86-64, opt/no-opt), token counter, Open/Save dialog.
+Ghost autocomplete (real Q2 elf
+subprocess, up to 6 lines, push-text-down prototype) is
+flag-off by default (`TOK_IDE_AI=1` / ghost.conf to enable);
+selftest 216 PASS.
 
 Tok language, books, and AI tools (tokpack/tokindex/tokdigest +
 MCP server): https://github.com/Erinsahootie/tok-lang and

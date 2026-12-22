@@ -31,6 +31,9 @@ cd tok-native-ide
 ./tok-ide --selftest    # headless logic checks, no display
 ./tok-ide --demo        # open, load fib, run it, assemble, exit
 ./tok-ide --demo-ai     # demo + AI panel open (no-key state)
+./tok-ide --demo-ghost  # demo + ghost visible (real elf if found, else labelled stub)
+./tok-ide --demo-ghost-multi # labelled multi-line ghost stub
+./tok-ide --demo-ghost-push  # labelled push-text-down ghost stub
 ./tok-ide --screenshot shot.ppm   # demo + PPM screenshot
 ./tok-ide --ai-test "hi"  # one headless AI request, print reply
 ```
@@ -201,6 +204,79 @@ capped (~40 KB of file/assembly, 16 KB of Run output).
 `./tok-ide --ai-test "prompt"` does one request headless,
 which is also how the transport is mock-tested without a key.
 
+## Ghost autocomplete (slice 4 + AI/AJ/AK, real model, flag off)
+
+Off by default; the editor is identical to before until
+you turn it on with `TOK_IDE_AI=1` or
+`~/.config/tok-ide/ghost.conf` (`enabled=1`, optional
+`debounce_ms=` / `min_prefix_chars=` / `elf_path=` /
+`pack_path=` / `timeout_ms=` / `profile=` / `format=` /
+`cache_lam=` / `push=`; unknown keys or bad values keep it off and
+say so in the status bar; `TOK_IDE_AI=0` overrides a
+saved enable). The backend is the Q2 model elf
+(`tok_ai_mini_q2.elf --greedy-fim`, cap16, no_repeat 4)
+run as a background subprocess — the editor never blocks
+on it, a result that arrives after you have typed on is
+discarded, and one that takes over `timeout_ms`
+(default 2000) is dropped with a status line. It looks
+for the elf/pack beside the IDE, in a sibling
+`../tok-ai-model/` checkout, or where `TOK_IDE_AI_ELF` /
+`TOK_IDE_AI_PACK` (or the conf keys) point; an explicit
+path that is missing means unavailable, never a silent
+switch to a different model, and the status bar names
+the live pack **and profile**.
+
+Format/profile (round AJ): the default is unchanged —
+**PSM + cache 0**, the measured host defaults. The
+round-Q **L2R + cache lam=0.08** profile is explicit
+opt-in only: `profile=l2r-cache` in ghost.conf or
+`TOK_IDE_AI_PROFILE=l2r-cache` (`profile=psm` is the
+default). `format=psm|spm|l2r` and `cache_lam=0..1`
+(≤3 decimals) override individually, later keys win,
+and `TOK_IDE_AI_FORMAT` / `TOK_IDE_AI_CACHE_LAM` do the
+same from the environment; a bad profile/format/lam
+keeps the ghost off and names itself, never a guessed
+profile. Flipping the default to L2R (or SPM) is still
+Erin's call — this only makes the measured candidate
+one config line away, with the status bar always
+showing which profile is live
+(e.g. `ghost on: weights_medium_cycle6.int8.bin
+L2R+cache0.08 cap16`).
+
+While a ghost is visible: Tab accepts it, Esc dismisses
+it (no re-arm), Ctrl+Right accepts one word, typing its
+first character consumes it. With no ghost visible those
+keys do exactly what they always did (Tab indents, Esc
+closes the panel/clears selection, Ctrl+Right jumps a
+word), and a selection means no ghost at all. Up to
+**6 ghost lines render** (round AI), in muted grey:
+line 1 at the cursor, later lines at the editor margin
+with their own indent, clipped to the pane and to the
+rows below the cursor, `...` when lines are cut, an
+editor-bg fill behind the ghost text only so overdrawn
+real text does not show through mid-word. Those
+bindings and the render are reversible defaults
+awaiting Erin's call, not settled design.
+
+Push-text-down (round AK, prototype, **off by default**):
+`push=1` in ghost.conf or `TOK_IDE_AI_PUSH=1` makes ghost
+lines 2+ occupy virtual rows — real lines below the
+cursor (and their line numbers) shift down instead of
+being overdrawn, clip at the pane bottom, and shift back
+on accept/dismiss; clicks in the virtual rows land on
+the cursor line, clicks below map back up. Cursor,
+selection, scroll and accept are unchanged; suffix text
+after the cursor on the cursor line still sits under
+ghost line 1. Status bar appends `push` when it is on.
+`--demo-ghost-push` is the labelled stub screenshot
+(`ghost-push.png`); overdraw vs push is Erin's feel call.
+`./tok-ide --demo-ghost --screenshot ghost.ppm` shows a
+real ghost headlessly, `--demo-ghost-multi` a labelled
+deterministic multi-line stub, and
+`TOK_IDE_AI=1 ./tok-ide --ghost-test "s := 41"` prints
+one real suggestion without a display (add
+`TOK_IDE_AI_PROFILE=l2r-cache` for the opt-in profile).
+
 ## Limits (v1, stated plainly)
 
 - X11/XWayland only; assumes a 24-bit TrueColor visual (pixel
@@ -228,7 +304,11 @@ which is also how the transport is mock-tested without a key.
   redraw into Tok's bump arena and eventually trapped
   `arena exhausted` on a real desktop; fixed, with a
   selftest regression check. Redraws also coalesce queued
-  events, so an Expose storm cannot spin the loop.)
+  events, so an Expose storm cannot spin the loop. Round
+  AF: `XCopyArea` no longer queues a NoExpose per frame
+  (`XSetGraphicsExposures` off) and only screen-changing
+  events mark a redraw — idle is a blocking `XNextEvent`,
+  measured 0 NoExpose / 0 sleeps in 3 s under Xvfb.)
 - Highlighting is lexical (one scanner shared with the token
   counter), not a parse — same honesty level as most editors.
 
@@ -240,7 +320,7 @@ Wayland/XWayland session still needs eyes on it:
 ```sh
 cd tok-native-ide   # sibling of tok-lang/
 ./build.sh --selfhost
-./tok-ide --selftest        # expect: 146 PASS, selftest: all passed
+./tok-ide --selftest        # expect: 216 PASS, selftest: all passed
 ./tok-ide                   # window opens, Bright & Cool
 ```
 
@@ -264,7 +344,7 @@ MIT licence — see [LICENSE](LICENSE).
 
 ## Version
 
-Current version: **0.3.1** — family-wide semantic versioning by
+Current version: **0.4.0** — family-wide semantic versioning by
 stage/round (patch = small bugfixes, minor = bigger features,
 major =
 breaking), recorded in `VERSION`; see `CHANGELOG.md` and the

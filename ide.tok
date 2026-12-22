@@ -29,7 +29,16 @@
 // Ctrl+A select all, Ctrl+C/X/V clipboard, F12 go to
 // definition (Alt+Left back), Ctrl+R run, Ctrl+S save,
 // Ctrl+O open, Ctrl+I AI, Esc closes the AI panel / clears
-// the selection, Ctrl+Q quit.
+// the selection, Ctrl+Q quit. Ghost autocomplete (slice 4,
+// real Q2 elf subprocess, flag OFF by default --
+// TOK_IDE_AI=1 or ~/.config/tok-ide/ghost.conf
+// enabled=1, plus a discovered elf+pack or it stays
+// unavailable and says so): only while a
+// ghost is visible, Tab accepts it, Esc dismisses it,
+// Ctrl+Right accepts one word; otherwise those keys do
+// exactly what they always did. Up to 6 lines render in
+// C_MUTED (push-text-down off by default): reversible
+// defaults flagged for Erin, not settled design.
 // Mouse: click examples/buttons/editor, drag to select,
 // double-click selects a word, wheel scrolls panes.
 // Undo is a ring of deltas (typing/backspace/delete runs
@@ -42,7 +51,15 @@
 // Headless: --selftest (logic checks, no display), --demo
 // (open, load fib, run, assemble, draw, exit), --demo-ai (demo
 // with the AI panel open in its no-key state), --screenshot
-// f.ppm, --ai-test [prompt] (one AI request, print reply).
+// f.ppm, --ai-test [prompt] (one AI request, print reply),
+// --ghost-test <prefix> [suffix] (one ghost request, print
+// it; still needs TOK_IDE_AI=1 / ghost.conf enabled=1),
+// --demo-ghost / --demo-ghost-multi / --demo-ghost-push
+// (ghost screenshot states; multi/push are labelled
+// deterministic stubs). push=1 in ghost.conf or
+// TOK_IDE_AI_PUSH=1: multi-line ghost pushes real text
+// below down (virtual rows) instead of overdrawing it;
+// default off, round-AI overdraw unchanged.
 
 // ---------------------------------------------------------- Xlib
 extern fn XOpenDisplay(name:i64) -> i64 !io
@@ -55,6 +72,10 @@ extern fn XSelectInput(dpy:i64, win:i64, mask:i64) -> i32 !io
 extern fn XMapWindow(dpy:i64, win:i64) -> i32 !io
 extern fn XStoreName(dpy:i64, win:i64, name:[]u8) -> i32 !io
 extern fn XCreateGC(dpy:i64, win:i64, mask:i64, values:i64) -> i64 !io
+// Round AF: graphics_exposures off, or every XCopyArea in
+// draw() queues a NoExpose event that redraws again (the
+// idle redraw loop -- see event_marks_redraw).
+extern fn XSetGraphicsExposures(dpy:i64, gc:i64, e:i32) -> i32 !io
 extern fn XSetForeground(dpy:i64, gc:i64, color:i64) -> i32 !io
 extern fn XFillRectangle(dpy:i64, win:i64, gc:i64, x:i32, y:i32,
   w:i32, h:i32) -> i32 !io
@@ -87,6 +108,19 @@ extern fn XDestroyImage(img:i64) -> i32 !io
 extern fn memcpy(dst:i64, src:i64, n:i64) -> i64
 extern fn system(cmd:[]u8) -> i32 !io
 extern fn getenv(name:[]u8) -> i64 !io
+// Loop wakeup (native-wiring slice 2, round AC): the only
+// clock/sleep externs. Slice 3 (round AE) arms
+// wake_deadline_ms for the ghost debounce, but only when
+// the ghost flag is on; flag off (default) the main loop
+// stays on blocking XNextEvent, adding no wakeups.
+extern fn clock_gettime(clk:i32, ts:i64) -> i32 !io
+extern fn usleep(usec:i32) -> i32 !io
+// Slice 4: elf/pack discovery (access: X_OK=1, R_OK=4) and
+// per-process gen-file names so two IDEs never collide.
+// access takes addr() not a slice: a slice extern passes
+// ptr+len, and C would read len as the mode argument.
+extern fn access(path:i64, mode:i32) -> i32 !io
+extern fn getpid() -> i32 !io
 // Clipboard: X selection ownership (CLIPBOARD). Paste from
 // another owner is async: XConvertSelection, then the
 // SelectionNotify event completes it in the main loop.
@@ -244,6 +278,71 @@ atom_buf := alloc(u8, 8)
 int_tmp := alloc(u8, 24)
 num_buf := alloc(u8, 24)
 pos_buf := alloc(u8, 64)
+// Wakeup state: deadline in monotonic ms, -1 = disarmed
+// (the default, and the only state until slice 3 arms it).
+// wake_fires counts fired wakeups for selftest/status proof.
+wake_deadline_ms := 0 - 1
+wake_fires := 0
+ts_buf := alloc(u8, 16)
+// Ghost autocomplete state (slice 3 round AE state machine,
+// slice 4 round AG elf subprocess): mirrors
+// ide_host.py GhostSession. Flag
+// default OFF: ghost_enabled stays false unless
+// TOK_IDE_AI / ghost.conf turns it on, and while off no
+// debounce is armed, no ghost shows, keys are unchanged.
+// Ghost text is display-only: it never enters text before
+// accept, so dirty/save/token-count/F12 stay clean.
+ghost_enabled := false
+ghost_debounce_ms := 250
+ghost_min_prefix := 3
+ghost_buf := alloc(u8, 1024)
+ghost_len := 0
+ghost_cursor := 0 - 1     // cursor the ghost is anchored at
+ghost_gen := 0            // bumped on every invalidation
+ghost_pending_gen := 0 - 1
+ghost_armed := false      // debounce outstanding
+ghost_deadline_ms := 0 - 1
+ghost_prev_cursor := 0    // snapshot for change detection
+ghost_prev_len := 0
+ghost_prev_sel := false
+ghost_requests := 0
+ghost_shown := 0
+ghost_accepted := 0
+ghost_partial := 0
+ghost_dismissed := 0
+ghost_stale := 0
+ghost_suppressed_n := 0
+ghost_env_buf := alloc(u8, 256)
+ghost_path_buf := alloc(u8, 512)
+// Slice 4 backend: discovered elf + pack (empty = none),
+// one in-flight subprocess at a time, polled on the wakeup.
+ghost_elf_buf := alloc(u8, 512)
+ghost_elf_len := 0
+ghost_pack_buf := alloc(u8, 512)
+ghost_pack_len := 0
+ghost_backend_ok := false
+ghost_elf_explicit := false
+ghost_pack_explicit := false
+ghost_timeout_ms := 2000
+// Round AJ format/profile: default PSM + cache 0 (the
+// measured host defaults, unchanged). L2R+cache0.08 is
+// explicit opt-in only (profile=l2r-cache); fmt 0=psm
+// 1=spm 2=l2r, cache stored as lam*1000 (no float fmt).
+ghost_fmt := 0
+ghost_cache_milli := 0
+// Round AK push-text-down prototype: default OFF (round-AI
+// overdraw stays the default render). push=1 /
+// TOK_IDE_AI_PUSH=1 makes ghost lines 2.. occupy virtual
+// rows, shifting real lines below the cursor down instead
+// of overdrawing them. Display-only either way.
+ghost_push := false
+ghost_inflight_gen := 0 - 1
+ghost_inflight_since := 0
+ghost_timeouts := 0
+ghost_errors := 0
+ghost_unavail_told := false
+ghost_cmd_buf := alloc(u8, 2048)
+ghost_file_buf := alloc(u8, 512)
 
 target_riscv := false
 opt := true
@@ -391,6 +490,75 @@ fn set_status_count(prefix:[]u8, n:i64, suffix:[]u8) {
   status_len = append_to(status_buf, 0, prefix)
   status_len = append_int(status_buf, status_len, n)
   status_len = append_to(status_buf, status_len, suffix)
+}
+
+// ---------------------------------------------------------- wakeup
+// Slice 2: a deadline the event loop can wake for, with no
+// feature behind it yet. Pure helpers first (selftest drives
+// them with fake times); now_ms/wake_arm/wake_poll are the
+// thin clock wrappers. Disarmed (-1) is the default and the
+// loop never sleeps or polls in that state.
+fn wake_deadline_for(now:i64, delay_ms:i64) -> i64 {
+  if now < 0 || delay_ms < 0 { ret 0 - 1 }
+  ret now + delay_ms
+}
+// How long the loop may sleep before re-checking: -1 =
+// disarmed or clock failed (block on XNextEvent instead),
+// 0 = due now, else capped at 5 ms so an X event arriving
+// mid-sleep is delayed by at most that (armed state only).
+fn wake_wait_ms(now:i64, deadline:i64) -> i64 {
+  if deadline < 0 || now < 0 { ret 0 - 1 }
+  if now >= deadline { ret 0 }
+  if deadline - now > 5 { ret 5 }
+  ret deadline - now
+}
+fn now_ms() -> i64 !io {
+  // CLOCK_MONOTONIC = 1 on Linux; timespec is sec + nsec.
+  if clock_gettime(1, addr(ts_buf)) != 0 { ret 0 - 1 }
+  ret get_i64(ts_buf, 0) * 1000 + get_i64(ts_buf, 8) / 1000000
+}
+fn wake_arm(delay_ms:i64) !io {
+  // Keep the earliest deadline: a 250 ms debounce arm must
+  // not push back a 25 ms ghost-result poll (slice 4).
+  nd := wake_deadline_for(now_ms(), delay_ms)
+  if wake_deadline_ms >= 0 && nd >= 0 &&
+     wake_deadline_ms < nd {
+    ret
+  }
+  wake_deadline_ms = nd
+}
+fn wake_disarm() {
+  wake_deadline_ms = 0 - 1
+}
+// True exactly once when the deadline passes; disarms as it
+// fires. A failed clock disarms too -- a lost wakeup beats a
+// spinning loop, and slice 3 re-arms on the next edit.
+// Round AF (idle redraw wake): which X events can change
+// what is on screen. GraphicsExpose (13) / NoExpose (14)
+// never do -- and draw()'s XCopyArea used to queue a
+// NoExpose after every frame (GC graphics_exposures
+// defaults on), which the old "redraw on any event" branch
+// turned into a self-sustaining ~970 redraw/s idle loop
+// under Xvfb (4858 NoExpose in 5 s, strace). Two fixes:
+// XSetGraphicsExposures off at GC creation stops the
+// events at the source, and this whitelist + a need_draw
+// flag means an unhandled event can never spin draw()
+// again, while a queued key followed by a stray NoExpose
+// still redraws once (need_draw survives the stray).
+fn event_marks_redraw(etype:i64, expose_count:i64) -> bool {
+  if etype == 12 { ret expose_count == 0 }
+  ret etype == 2 || etype == 4 || etype == 5 ||
+      etype == 6 || etype == 22 || etype == 29 ||
+      etype == 30 || etype == 31 || etype == 33
+}
+fn wake_poll() -> bool !io {
+  if wake_deadline_ms < 0 { ret false }
+  now := now_ms()
+  if now < 0 { wake_disarm(); ret false }
+  if now < wake_deadline_ms { ret false }
+  wake_disarm()
+  wake_fires += 1
+  ret true
 }
 
 // ---------------------------------------------------------- examples
@@ -985,6 +1153,1011 @@ fn indent_selection(outdent:bool) {
     set_status_count("indented ", lines, " lines")
   }
 }
+
+// ---------------------------------------------------------- ghost
+// Slice 3 state machine (round AE), mirroring ide_host.py
+// GhostSession: disabled -> idle -> debouncing -> pending
+// -> ghost. Slice 4 (round AG) backend: the Q2 elf run as
+// a background subprocess (--greedy-fim, cap16,
+// no_repeat 4). Default format/profile stays PSM + cache
+// 0; round AJ adds explicit opt-in config only
+// (profile=l2r-cache, format=, cache_lam=) -- flipping
+// the default is still Erin's call, not this code.
+// Round AI renders up to 6 ghost lines (flag off default
+// unchanged; see draw()).
+// Prefix/suffix go in per-gen temp files, never in the
+// shell command; elf/pack paths are validated to a safe
+// charset before they ever reach system(). The loop polls
+// for the gen's exit-code file on the slice-2 wakeup;
+// timeout abandons the gen (the elf finishes into files
+// nobody reads, the editor never wedges). Generation
+// tokens are per-request: a result whose token is no
+// longer pending (edit/dismiss/timeout/newer request) is
+// discarded, never shown.
+fn ghost_visible() -> bool {
+  ret ghost_enabled && ghost_len > 0 && !has_sel() &&
+      cursor == ghost_cursor
+}
+fn ghost_first_line_len() -> i64 {
+  n := 0
+  for n < ghost_len && ghost_buf[n] != 10 { n += 1 }
+  ret n
+}
+// ----- multi-line ghost render (round AI, flag off) -----
+// Pure line geometry over ghost_buf, allocation-free like
+// the rest of the draw path. A trailing newline does not
+// add an empty rendered line ("a\n" is one line).
+fn ghost_max_render_lines() -> i64 { ret 6 }
+fn ghost_line_count() -> i64 {
+  if ghost_len <= 0 { ret 0 }
+  n := 1
+  for i in 0..ghost_len - 1 {
+    if ghost_buf[i] == 10 { n += 1 }
+  }
+  ret n
+}
+fn ghost_line_start(k:i64) -> i64 {
+  if k < 0 { ret 0 - 1 }
+  if k == 0 {
+    if ghost_len <= 0 { ret 0 - 1 }
+    ret 0
+  }
+  seen := 0
+  for i in 0..ghost_len {
+    if ghost_buf[i] == 10 {
+      seen += 1
+      if seen == k {
+        if i + 1 >= ghost_len { ret 0 - 1 }
+        ret i + 1
+      }
+    }
+  }
+  ret 0 - 1
+}
+fn ghost_line_len_at(k:i64) -> i64 {
+  s := ghost_line_start(k)
+  if s < 0 { ret 0 }
+  n := 0
+  for s + n < ghost_len && ghost_buf[s + n] != 10 { n += 1 }
+  ret n
+}
+// Lines that fit: capped at ghost_max_render_lines and at
+// the editor rows left below the cursor row.
+fn ghost_render_lines(visible:i64, row:i64) -> i64 {
+  if row < 0 || row >= visible { ret 0 }
+  n := ghost_line_count()
+  if n > ghost_max_render_lines() {
+    n = ghost_max_render_lines()
+  }
+  if n > visible - row { n = visible - row }
+  if n < 0 { ret 0 }
+  ret n
+}
+fn ghost_render_truncated(visible:i64, row:i64) -> bool {
+  ret ghost_line_count() > ghost_render_lines(visible, row)
+}
+// ----- push-text-down prototype (round AK, flag off) ----
+// Pure geometry, allocation-free. Line 0 stays inline at
+// the cursor; each further rendered ghost line is one
+// virtual row inserted after the cursor line. Real lines
+// below shift by that many rows (their line numbers move
+// with them); lines pushed past the pane bottom clip,
+// exactly as if the file grew. Cursor/selection/scroll
+// are untouched, so accept/dismiss needs no scroll fix-up:
+// dismissing just removes the virtual rows. Suffix text
+// after the cursor on the cursor line stays put (ghost
+// line 0 overdraws it, as in round AI) -- pushing the
+// suffix too would need a second virtual segment and is
+// an Erin feel call, not assumed here.
+fn ghost_push_rows(visible:i64, row:i64) -> i64 {
+  if !ghost_push || !ghost_visible() { ret 0 }
+  n := ghost_render_lines(visible, row)
+  if n <= 1 { ret 0 }
+  ret n - 1
+}
+// Display-row shift for a real line (0 unless push is on,
+// a ghost shows, and the line is below the cursor line).
+fn ghost_row_shift(line:i64, visible:i64) -> i64 {
+  if !ghost_push || !ghost_visible() { ret 0 }
+  cl := line_of(cursor)
+  if line <= cl { ret 0 }
+  ret ghost_push_rows(visible, cl - scroll_line)
+}
+// Inverse for mouse clicks: display row -> real line.
+// Clicks in the virtual ghost rows land on the cursor
+// line (the ghost is not real text to place a cursor in);
+// clicks below map back up by the shift. Push off (the
+// default) this is the identity it always was.
+fn ghost_click_line(drow:i64, visible:i64) -> i64 {
+  line := scroll_line + drow
+  if !ghost_push || !ghost_visible() { ret line }
+  crow := line_of(cursor) - scroll_line
+  push := ghost_push_rows(visible, crow)
+  if push <= 0 || drow <= crow { ret line }
+  if drow <= crow + push { ret line_of(cursor) }
+  ret line - push
+}
+fn ghost_snapshot() {
+  ghost_prev_cursor = cursor
+  ghost_prev_len = text_len
+  ghost_prev_sel = has_sel()
+}
+fn ghost_invalidate() {
+  ghost_len = 0
+  ghost_cursor = 0 - 1
+  ghost_pending_gen = 0 - 1
+  ghost_gen += 1
+}
+fn ghost_disarm() {
+  ghost_armed = false
+  ghost_deadline_ms = 0 - 1
+  // An in-flight elf still needs its poll wakeup.
+  if ghost_inflight_gen < 0 { wake_disarm() }
+}
+fn ghost_reset_state() {
+  ghost_invalidate()
+  ghost_disarm()
+  ghost_inflight_gen = 0 - 1
+  ghost_snapshot()
+}
+fn ghost_set_enabled(on:bool) {
+  ghost_enabled = on
+  if !on { ghost_reset_state() }
+  ghost_snapshot()
+}
+// Arm the debounce for an absolute deadline (fake times in
+// selftest; ghost_arm_now is the real-clock path and also
+// arms the slice-2 loop wakeup).
+fn ghost_arm_at(now:i64) {
+  if !ghost_enabled || now < 0 { ret }
+  ghost_armed = true
+  ghost_deadline_ms = now + ghost_debounce_ms
+}
+fn ghost_arm_now() !io {
+  if !ghost_enabled { ret }
+  now := now_ms()
+  if now < 0 { ghost_disarm(); ret }
+  ghost_arm_at(now)
+  wake_arm(ghost_debounce_ms)
+}
+// After any key/button that may have moved the cursor or
+// edited the buffer. Typing the ghost's head char consumes
+// it (ghost shrinks, no new request); any other change
+// invalidates and re-arms the debounce. Selection present
+// means no ghost, ever.
+fn ghost_after_change(typed:u8, had_ghost:bool, head:u8,
+                      ghost_at:i64) !io {
+  if !ghost_enabled { ghost_snapshot(); ret }
+  if had_ghost && typed != 0 && typed == head &&
+     cursor == ghost_at + 1 && !has_sel() &&
+     cursor > 0 && text[cursor - 1] == head {
+    for i in 1..ghost_len { ghost_buf[i - 1] = ghost_buf[i] }
+    ghost_len -= 1
+    ghost_cursor = cursor
+    ghost_snapshot()
+    if ghost_len == 0 {
+      ghost_cursor = 0 - 1
+      ghost_arm_now()
+    }
+    ret
+  }
+  if cursor != ghost_prev_cursor ||
+     text_len != ghost_prev_len || has_sel() != ghost_prev_sel {
+    ghost_invalidate()
+    ghost_arm_now()
+  }
+  ghost_snapshot()
+}
+fn ghost_suppressed(s:[]u8) -> bool {
+  if len(s) > 512 { ret true }
+  if contains(s, len(s), "<fim_pre>") ||
+     contains(s, len(s), "<fim_suf>") ||
+     contains(s, len(s), "<fim_mid>") { ret true }
+  any := false
+  for i in 0..len(s) {
+    if s[i] == 0 { ret true }
+    if s[i] > 32 { any = true }
+  }
+  ret !any
+}
+// Start a request if the debounce has elapsed. Returns the
+// generation token for ghost_complete, or -1. Ineligible
+// (selection, short/blank prefix) disarms, mirroring
+// GhostSession.begin.
+fn ghost_begin(now:i64) -> i64 {
+  if !ghost_enabled || ghost_len > 0 { ret 0 - 1 }
+  if !ghost_armed || now < ghost_deadline_ms { ret 0 - 1 }
+  if has_sel() || cursor < ghost_min_prefix {
+    ghost_disarm()
+    ret 0 - 1
+  }
+  any := false
+  for i in 0..cursor {
+    if text[i] > 32 { any = true }
+  }
+  if !any {
+    ghost_disarm()
+    ret 0 - 1
+  }
+  ghost_armed = false
+  ghost_deadline_ms = 0 - 1
+  wake_disarm()
+  // Per-request token: gen moves on immediately, so an
+  // abandoned/timed-out request's files can never be
+  // mistaken for the next request's.
+  ghost_pending_gen = ghost_gen
+  ghost_gen += 1
+  ghost_requests += 1
+  ret ghost_pending_gen
+}
+fn ghost_complete(token:i64, s:[]u8) -> bool {
+  if ghost_pending_gen < 0 || token != ghost_pending_gen ||
+     !ghost_enabled {
+    ghost_stale += 1
+    ret false
+  }
+  ghost_pending_gen = 0 - 1
+  if ghost_suppressed(s) {
+    ghost_suppressed_n += 1
+    ret false
+  }
+  ghost_len = copy_to(ghost_buf, s)
+  ghost_cursor = cursor
+  ghost_shown += 1
+  ret true
+}
+// Slice-3 stub, kept ONLY as the labelled --demo-ghost
+// fallback when no elf/pack is discoverable. The real
+// backend below never falls back to it silently.
+fn ghost_stub_text() -> []u8 { ret " + 1" }
+// Labelled multi-line stub, --demo-ghost-multi only
+// (deterministic screenshot; never a backend fallback).
+fn ghost_stub_multi_text() -> []u8 {
+  ret " + 1\n  print(s + 1)\n  print(s + 2)"
+}
+
+// ----- slice 4: elf subprocess backend -----
+// Safe shell charset for elf/pack paths: no spaces, quotes
+// or metacharacters ever reach system(). A path outside
+// this set makes the backend unavailable (status says so)
+// rather than quoted-and-hoped. ~ is expanded before this
+// check's result is used (ghost_set_path).
+fn ghost_path_ok(v:[]u8) -> bool {
+  if len(v) == 0 || len(v) > 500 { ret false }
+  for i in 0..len(v) {
+    c := v[i]
+    ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') || c == '/' || c == '.' ||
+          c == '_' || c == '-' || c == '~' || c == '+' ||
+          c == '@' || c == '%'
+    if !ok { ret false }
+  }
+  ret true
+}
+// Round AJ: elf fmt name + cache lam text for the command
+// and status line. Lam is milli-units, printed trimmed
+// (0 -> "0", 80 -> "0.08", 100 -> "0.1", 1000 -> "1") so
+// the default command stays byte-identical to slice 4.
+fn ghost_fmt_name() -> []u8 {
+  if ghost_fmt == 1 { ret "spm" }
+  if ghost_fmt == 2 { ret "l2r" }
+  ret "psm"
+}
+fn ghost_append_cache(dst:[]u8, at:i64) -> i64 {
+  m := ghost_cache_milli
+  if m <= 0 { ret append_to(dst, at, "0") }
+  if m >= 1000 { ret append_to(dst, at, "1") }
+  n := append_to(dst, at, "0.")
+  d1 := m / 100
+  d2 := m / 10 % 10
+  d3 := m % 10
+  n = append_int(dst, n, d1)
+  if d3 != 0 {
+    n = append_int(dst, n, d2)
+    n = append_int(dst, n, d3)
+  } else if d2 != 0 {
+    n = append_int(dst, n, d2)
+  }
+  ret n
+}
+// "PSM" / "SPM" / "L2R+cache0.08" for the status line:
+// the live profile is always named, never silent.
+fn ghost_append_profile(dst:[]u8, at:i64) -> i64 {
+  n := at
+  if ghost_fmt == 1 { n = append_to(dst, n, "SPM") }
+  else if ghost_fmt == 2 { n = append_to(dst, n, "L2R") }
+  else { n = append_to(dst, n, "PSM") }
+  if ghost_cache_milli > 0 {
+    n = append_to(dst, n, "+cache")
+    n = ghost_append_cache(dst, n)
+  }
+  ret n
+}
+fn ghost_basename_start(buf:[]u8, n:i64) -> i64 {
+  start := 0
+  for i in 0..n {
+    if buf[i] == '/' { start = i + 1 }
+  }
+  ret start
+}
+// Pure timeout decision (selftest drives fake times).
+fn ghost_inflight_expired(now:i64, since:i64,
+                          timeout_ms:i64) -> bool {
+  if now < 0 || since < 0 { ret false }
+  ret now - since >= timeout_ms
+}
+// /tmp/tok-ide-ghost-<pid>-<gen>-<kind> into ghost_file_buf.
+fn ghost_gen_path(pid:i64, gen:i64, kind:[]u8) -> i64 {
+  n := append_to(ghost_file_buf, 0, "/tmp/tok-ide-ghost-")
+  n = append_int(ghost_file_buf, n, pid)
+  n = append_to(ghost_file_buf, n, "-")
+  n = append_int(ghost_file_buf, n, gen)
+  n = append_to(ghost_file_buf, n, "-")
+  n = append_to(ghost_file_buf, n, kind)
+  ret n
+}
+// The background command, built pure for selftest: rm the
+// gen's out/code, run the elf into out, record its exit
+// code, all in a background subshell so system() returns
+// at once. Empty side = "-" (elf sentinel; an empty file
+// would refuse). User text is in the pre/suf files only.
+fn ghost_build_cmd(pid:i64, gen:i64, has_pre:bool,
+                   has_suf:bool) -> i64 {
+  n := append_to(ghost_cmd_buf, 0, "rm -f ")
+  n = append_to(ghost_cmd_buf, n,
+                sub(ghost_file_buf, 0,
+                    ghost_gen_path(pid, gen, "out")))
+  n = append_to(ghost_cmd_buf, n, " ")
+  n = append_to(ghost_cmd_buf, n,
+                sub(ghost_file_buf, 0,
+                    ghost_gen_path(pid, gen, "code")))
+  n = append_to(ghost_cmd_buf, n, "; ( ")
+  n = append_to(ghost_cmd_buf, n,
+                sub(ghost_elf_buf, 0, ghost_elf_len))
+  n = append_to(ghost_cmd_buf, n, " --greedy-fim ")
+  n = append_to(ghost_cmd_buf, n,
+                sub(ghost_pack_buf, 0, ghost_pack_len))
+  n = append_to(ghost_cmd_buf, n, " ")
+  if has_pre {
+    n = append_to(ghost_cmd_buf, n,
+                  sub(ghost_file_buf, 0,
+                      ghost_gen_path(pid, gen, "pre")))
+  } else {
+    n = append_to(ghost_cmd_buf, n, "-")
+  }
+  n = append_to(ghost_cmd_buf, n, " ")
+  if has_suf {
+    n = append_to(ghost_cmd_buf, n,
+                  sub(ghost_file_buf, 0,
+                      ghost_gen_path(pid, gen, "suf")))
+  } else {
+    n = append_to(ghost_cmd_buf, n, "-")
+  }
+  n = append_to(ghost_cmd_buf, n, " 16 ")
+  n = append_to(ghost_cmd_buf, n, ghost_fmt_name())
+  n = append_to(ghost_cmd_buf, n, " 4 ")
+  n = ghost_append_cache(ghost_cmd_buf, n)
+  n = append_to(ghost_cmd_buf, n, " > ")
+  n = append_to(ghost_cmd_buf, n,
+                sub(ghost_file_buf, 0,
+                    ghost_gen_path(pid, gen, "out")))
+  n = append_to(ghost_cmd_buf, n, " 2>/dev/null; echo $? > ")
+  n = append_to(ghost_cmd_buf, n,
+                sub(ghost_file_buf, 0,
+                    ghost_gen_path(pid, gen, "code")))
+  n = append_to(ghost_cmd_buf, n, " ) &")
+  if n < len(ghost_cmd_buf) {
+    ghost_cmd_buf[n] = 0
+    n += 1
+  }
+  ret n
+}
+fn ghost_cleanup_gen(pid:i64, gen:i64) !io {
+  n := append_to(ghost_cmd_buf, 0, "rm -f ")
+  n = append_to(ghost_cmd_buf, n,
+                sub(ghost_file_buf, 0,
+                    ghost_gen_path(pid, gen, "pre")))
+  n = append_to(ghost_cmd_buf, n, " ")
+  n = append_to(ghost_cmd_buf, n,
+                sub(ghost_file_buf, 0,
+                    ghost_gen_path(pid, gen, "suf")))
+  n = append_to(ghost_cmd_buf, n, " ")
+  n = append_to(ghost_cmd_buf, n,
+                sub(ghost_file_buf, 0,
+                    ghost_gen_path(pid, gen, "out")))
+  n = append_to(ghost_cmd_buf, n, " ")
+  n = append_to(ghost_cmd_buf, n,
+                sub(ghost_file_buf, 0,
+                    ghost_gen_path(pid, gen, "code")))
+  if n < len(ghost_cmd_buf) {
+    ghost_cmd_buf[n] = 0
+    n += 1
+  }
+  system(sub(ghost_cmd_buf, 0, n))
+}
+// A request that will never show: clear pending iff it is
+// still the pending one (a newer request keeps its own).
+fn ghost_fail(token:i64) {
+  if ghost_pending_gen == token { ghost_pending_gen = 0 - 1 }
+}
+// Launch the elf for a begun token. False = no ghost will
+// come (unavailable / write failed); status says why once.
+fn ghost_launch(token:i64) -> bool !io {
+  if !ghost_backend_ok {
+    ghost_fail(token)
+    ghost_errors += 1
+    if !ghost_unavail_told {
+      ghost_unavail_told = true
+      set_status("ghost unavailable: no elf/pack found (set TOK_IDE_AI_ELF / TOK_IDE_AI_PACK)")
+    }
+    ret false
+  }
+  if ghost_inflight_gen >= 0 {
+    // Superseded mid-flight: its gen files are orphaned
+    // and never read -- stale by construction.
+    ghost_stale += 1
+  }
+  pid := i64(getpid())
+  // Host-side window: last/first 8192 bytes nearest the
+  // cursor (the elf's encode cap; it truncates to ctx).
+  pre_lo := 0
+  if cursor > 8192 { pre_lo = cursor - 8192 }
+  suf_hi := text_len
+  if suf_hi > cursor + 8192 { suf_hi = cursor + 8192 }
+  has_pre := cursor > pre_lo
+  has_suf := suf_hi > cursor
+  if has_pre {
+    pn := ghost_gen_path(pid, token, "pre")
+    if !writefile(sub(ghost_file_buf, 0, pn),
+                  sub(text, pre_lo, cursor)) {
+      ghost_fail(token)
+      ghost_errors += 1
+      set_status("ghost failed: cannot write /tmp prefix file")
+      ret false
+    }
+  }
+  if has_suf {
+    sn := ghost_gen_path(pid, token, "suf")
+    if !writefile(sub(ghost_file_buf, 0, sn),
+                  sub(text, cursor, suf_hi)) {
+      ghost_fail(token)
+      ghost_errors += 1
+      set_status("ghost failed: cannot write /tmp suffix file")
+      ret false
+    }
+  }
+  cn := ghost_build_cmd(pid, token, has_pre, has_suf)
+  system(sub(ghost_cmd_buf, 0, cn))
+  ghost_inflight_gen = token
+  ghost_inflight_since = now_ms()
+  wake_arm(25)   // poll for the code file / timeout
+  ret true
+}
+// Poll the in-flight elf. True = state changed (ghost
+// shown/dropped), redraw once. Still running re-arms the
+// 25 ms wakeup; timeout abandons the gen loudly in the
+// status line, never wedges, never shows late.
+fn ghost_poll_inflight() -> bool !io {
+  if ghost_inflight_gen < 0 { ret false }
+  gen := ghost_inflight_gen
+  pid := i64(getpid())
+  cn := ghost_gen_path(pid, gen, "code")
+  mark := arena_mark()
+  code_got := readfile(sub(ghost_file_buf, 0, cn))
+  if len(code_got) == 0 {
+    arena_reset(mark)
+    if ghost_inflight_expired(now_ms(), ghost_inflight_since,
+                              ghost_timeout_ms) {
+      ghost_inflight_gen = 0 - 1
+      ghost_timeouts += 1
+      ghost_fail(gen)
+      set_status_count("ghost timed out after ",
+                       ghost_timeout_ms,
+                       "ms - suggestion dropped")
+      ret true
+    }
+    wake_arm(25)
+    ret false
+  }
+  code := 0
+  seen_digit := false
+  for i in 0..len(code_got) {
+    if code_got[i] >= '0' && code_got[i] <= '9' {
+      code = code * 10 + i64(code_got[i]) - 48
+      seen_digit = true
+    }
+  }
+  arena_reset(mark)
+  on := ghost_gen_path(pid, gen, "out")
+  out_got := readfile(sub(ghost_file_buf, 0, on))
+  // Copy out before cleanup/reset; ghost_complete copies
+  // into ghost_buf, so complete first, then reset.
+  ghost_inflight_gen = 0 - 1
+  if !seen_digit || code != 0 {
+    arena_reset(mark)
+    ghost_cleanup_gen(pid, gen)
+    ghost_errors += 1
+    ghost_fail(gen)
+    if seen_digit {
+      set_status_count("ghost elf failed (exit ", code,
+                       ") - no suggestion")
+    } else {
+      set_status("ghost elf failed - no suggestion")
+    }
+    ret true
+  }
+  shown := ghost_complete(gen, out_got)
+  arena_reset(mark)
+  ghost_cleanup_gen(pid, gen)
+  if shown {
+    set_status("ghost: Tab accept, Esc dismiss, Ctrl+Right word")
+  }
+  ret true
+}
+fn ghost_poll_due() !io {
+  ghost_poll_inflight()
+  token := ghost_begin(now_ms())
+  if token >= 0 { ghost_launch(token) }
+}
+fn ghost_accept() -> bool {
+  if !ghost_visible() { ret false }
+  n := ghost_len
+  ghost_len = 0
+  ghost_cursor = 0 - 1
+  ghost_gen += 1
+  insert_str(sub(ghost_buf, 0, n))
+  ghost_accepted += 1
+  set_status("ghost accepted - Ctrl+Z undoes")
+  ghost_snapshot()
+  ret true
+}
+// Word unit, mirroring GhostSession.accept_partial("word"):
+// leading newline + indent, else leading spaces/tabs plus
+// one word run or a single punctuation char; spaces-only
+// ghost is taken whole.
+fn ghost_word_len(buf:[]u8, n:i64) -> i64 {
+  if n <= 0 { ret 0 }
+  i := 0
+  if buf[0] == 10 {
+    i = 1
+    for i < n && (buf[i] == ' ' || buf[i] == 9) { i += 1 }
+    ret i
+  }
+  for i < n && (buf[i] == ' ' || buf[i] == 9) { i += 1 }
+  if i >= n { ret n }
+  if is_ident(buf[i]) {
+    for i < n && is_ident(buf[i]) { i += 1 }
+    ret i
+  }
+  ret i + 1
+}
+fn ghost_accept_partial_word() -> bool {
+  if !ghost_visible() { ret false }
+  take := ghost_word_len(ghost_buf, ghost_len)
+  if take <= 0 { ret false }
+  rest := ghost_len - take
+  insert_str(sub(ghost_buf, 0, take))
+  for i in 0..rest { ghost_buf[i] = ghost_buf[i + take] }
+  ghost_len = rest
+  ghost_cursor = cursor
+  if ghost_len == 0 {
+    ghost_cursor = 0 - 1
+    ghost_accepted += 1
+  }
+  ghost_partial += 1
+  ghost_gen += 1
+  set_status("ghost word accepted")
+  ghost_snapshot()
+  ret true
+}
+fn ghost_dismiss() {
+  if ghost_len > 0 { ghost_dismissed += 1 }
+  ghost_invalidate()
+  ghost_disarm()   // Esc means no: never re-arms
+  set_status("ghost dismissed")
+  ghost_snapshot()
+}
+// ----- ghost config: ghost.conf + TOK_IDE_AI -----
+// Separate file from ai.conf (the AI panel key must never
+// share a file a settings toggle rewrites). Strict like
+// ide_host.load_settings: unknown key / bad value = the
+// feature stays off and the status line names it, never a
+// guess. TOK_IDE_AI=0 is a kill switch over a saved enable.
+// Slice 4 keys: elf_path= / pack_path= / timeout_ms=
+// (100..10000, default 2000); round AJ keys: profile= /
+// format= / cache_lam= (see ghost_apply_profile). Env
+// TOK_IDE_AI_ELF / TOK_IDE_AI_PACK /
+// TOK_IDE_AI_TIMEOUT_MS / TOK_IDE_AI_PROFILE /
+// TOK_IDE_AI_FORMAT / TOK_IDE_AI_CACHE_LAM override the
+// file. Explicit elf/pack that is missing or unsafe =
+// backend unavailable, never a silent fallback to a
+// different model (ide_host.discover_pack rule). Only
+// searched candidates are skipped when absent.
+fn ghost_lower_eq(v:[]u8, lit:[]u8) -> bool {
+  if len(v) != len(lit) { ret false }
+  for i in 0..len(v) {
+    c := v[i]
+    if c >= 'A' && c <= 'Z' { c += 32 }
+    if c != lit[i] { ret false }
+  }
+  ret true
+}
+// 1 = on, 0 = off, -1 = not understood.
+fn ghost_parse_bool(v:[]u8) -> i64 {
+  if ghost_lower_eq(v, "1") || ghost_lower_eq(v, "on") ||
+     ghost_lower_eq(v, "true") || ghost_lower_eq(v, "yes") {
+    ret 1
+  }
+  if len(v) == 0 || ghost_lower_eq(v, "0") ||
+     ghost_lower_eq(v, "off") || ghost_lower_eq(v, "false") ||
+     ghost_lower_eq(v, "no") {
+    ret 0
+  }
+  ret 0 - 1
+}
+fn ghost_parse_int(v:[]u8) -> i64 {
+  if len(v) == 0 { ret 0 - 1 }
+  n := 0
+  for i in 0..len(v) {
+    if !is_digit(v[i]) { ret 0 - 1 }
+    n = n * 10 + i64(v[i] - '0')
+    if n > 100000 { ret 0 - 1 }
+  }
+  ret n
+}
+fn ghost_config_defaults() {
+  ghost_enabled = false
+  ghost_debounce_ms = 250
+  ghost_min_prefix = 3
+  ghost_elf_len = 0
+  ghost_pack_len = 0
+  ghost_backend_ok = false
+  ghost_elf_explicit = false
+  ghost_pack_explicit = false
+  ghost_timeout_ms = 2000
+  ghost_fmt = 0
+  ghost_cache_milli = 0
+  ghost_push = false
+  ghost_unavail_told = false
+}
+// Store an elf (kind 0) / pack (kind 1) path, expanding a
+// leading ~/ . False = unsafe charset or too long.
+fn ghost_set_path(kind:i64, v:[]u8) -> bool !io {
+  if !ghost_path_ok(v) { ret false }
+  if kind == 0 {
+    ghost_elf_len = 0
+  } else {
+    ghost_pack_len = 0
+  }
+  rest := v
+  if len(v) >= 2 && v[0] == '~' && v[1] == '/' {
+    home := getenv("HOME\0")
+    if home == 0 { ret false }
+    if kind == 0 {
+      ghost_elf_len = copy_cstr(ghost_elf_buf, home)
+    } else {
+      ghost_pack_len = copy_cstr(ghost_pack_buf, home)
+    }
+    rest = sub(v, 1, len(v))
+  } else if len(v) == 1 && v[0] == '~' {
+    ret false
+  }
+  if kind == 0 {
+    ghost_elf_len = append_to(ghost_elf_buf, ghost_elf_len,
+                              rest)
+    if ghost_elf_len >= len(ghost_elf_buf) { ret false }
+    ghost_elf_buf[ghost_elf_len] = 0
+    ghost_elf_explicit = true
+  } else {
+    ghost_pack_len = append_to(ghost_pack_buf,
+                               ghost_pack_len, rest)
+    if ghost_pack_len >= len(ghost_pack_buf) { ret false }
+    ghost_pack_buf[ghost_pack_len] = 0
+    ghost_pack_explicit = true
+  }
+  ret true
+}
+fn ghost_path_accessible(kind:i64) -> bool !io {
+  if kind == 0 {
+    if ghost_elf_len == 0 { ret false }
+    ret access(addr(sub(ghost_elf_buf, 0,
+                        ghost_elf_len + 1)), 1) == 0
+  }
+  if ghost_pack_len == 0 { ret false }
+  ret access(addr(sub(ghost_pack_buf, 0,
+                      ghost_pack_len + 1)), 4) == 0
+}
+// Try one searched candidate; absent = keep looking.
+fn ghost_try_candidate(kind:i64, cand:[]u8) -> bool !io {
+  if !ghost_set_path(kind, cand) { ret false }
+  if kind == 0 { ghost_elf_explicit = false }
+  else { ghost_pack_explicit = false }
+  ret ghost_path_accessible(kind)
+}
+// Discovery, enabled-only (flag off probes nothing, runs
+// nothing): explicit path wins and must work; otherwise
+// candidate names beside the IDE / in the sibling
+// tok-ai-model checkout / under ~/.config/tok-ide.
+fn ghost_discover() -> bool !io {
+  ghost_backend_ok = false
+  if ghost_elf_explicit {
+    if !ghost_path_accessible(0) { ret false }
+  } else if !ghost_try_candidate(0, "./tok_ai_mini_q2.elf") &&
+            !ghost_try_candidate(
+              0, "../tok-ai-model/tok_ai_mini_q2.elf") &&
+            !ghost_try_candidate(
+              0, "~/.local/bin/tok_ai_mini_q2.elf") {
+    ghost_elf_len = 0
+    ret false
+  }
+  if ghost_pack_explicit {
+    if !ghost_path_accessible(1) { ret false }
+  } else if !ghost_try_candidate(
+              1, "./weights_medium_cycle6.int8.bin") &&
+            !ghost_try_candidate(1, "./tok_ai_mini.int8.bin") &&
+            !ghost_try_candidate(
+              1, "../tok-ai-model/weights_medium_cycle6.int8.bin") &&
+            !ghost_try_candidate(
+              1, "../tok-ai-model/tok_ai_mini.int8.bin") &&
+            !ghost_try_candidate(
+              1, "~/.config/tok-ide/weights_medium_cycle6.int8.bin") &&
+            !ghost_try_candidate(
+              1, "~/.config/tok-ide/tok_ai_mini.int8.bin") {
+    ghost_pack_len = 0
+    ret false
+  }
+  ghost_backend_ok = true
+  ret true
+}
+fn ghost_status_on() {
+  // Attribution: which pack + profile is live, cap16.
+  bs := ghost_basename_start(ghost_pack_buf, ghost_pack_len)
+  status_len = append_to(status_buf, 0, "ghost on: ")
+  status_len = append_to(status_buf, status_len,
+                         sub(ghost_pack_buf, bs,
+                             ghost_pack_len))
+  status_len = append_to(status_buf, status_len, " ")
+  status_len = ghost_append_profile(status_buf, status_len)
+  status_len = append_to(status_buf, status_len, " cap16")
+  if ghost_push {
+    status_len = append_to(status_buf, status_len, " push")
+  }
+  status_len = append_to(status_buf, status_len,
+    " - Tab accept, Esc dismiss")
+}
+// ----- round AJ: format/profile parsing (strict) -----
+// profile=psm (default) | profile=l2r-cache (round-Q
+// L2R + cache lam=0.08, explicit opt-in only);
+// format=psm|spm|l2r and cache_lam=0..1 (<=3 decimals)
+// override individually. Later keys win over earlier
+// ones; env overrides file the same way. Bad value =
+// whole config bad = ghost off, never a guessed profile.
+fn ghost_parse_fmt(v:[]u8) -> i64 {
+  if ghost_lower_eq(v, "psm") { ret 0 }
+  if ghost_lower_eq(v, "spm") { ret 1 }
+  if ghost_lower_eq(v, "l2r") { ret 2 }
+  ret 0 - 1
+}
+fn ghost_apply_profile(v:[]u8) -> bool {
+  if ghost_lower_eq(v, "psm") {
+    ghost_fmt = 0
+    ghost_cache_milli = 0
+    ret true
+  }
+  if ghost_lower_eq(v, "l2r-cache") {
+    ghost_fmt = 2
+    ghost_cache_milli = 80
+    ret true
+  }
+  ret false
+}
+fn ghost_parse_cache_milli(v:[]u8) -> i64 {
+  if len(v) == 0 { ret 0 - 1 }
+  i := 0
+  whole := 0
+  digits := 0
+  for i < len(v) && is_digit(v[i]) {
+    whole = whole * 10 + i64(v[i] - '0')
+    if whole > 1 { ret 0 - 1 }
+    i += 1
+    digits += 1
+  }
+  if digits == 0 { ret 0 - 1 }
+  frac := 0
+  fdigits := 0
+  if i < len(v) {
+    if v[i] != '.' { ret 0 - 1 }
+    i += 1
+    for i < len(v) && is_digit(v[i]) {
+      if fdigits >= 3 { ret 0 - 1 }
+      frac = frac * 10 + i64(v[i] - '0')
+      fdigits += 1
+      i += 1
+    }
+    if fdigits == 0 { ret 0 - 1 }
+  }
+  if i != len(v) { ret 0 - 1 }
+  if fdigits == 1 { frac = frac * 100 }
+  if fdigits == 2 { frac = frac * 10 }
+  total := whole * 1000 + frac
+  if total > 1000 { ret 0 - 1 }
+  ret total
+}
+fn parse_ghost_config(buf:[]u8, n:i64) -> bool !io {
+  i := 0
+  for i < n {
+    start := i
+    for i < n && buf[i] != 10 { i += 1 }
+    s := start
+    e := i
+    i += 1
+    for s < e && (buf[s] == ' ' || buf[s] == 9) { s += 1 }
+    for e > s && (buf[e - 1] == ' ' || buf[e - 1] == 9 ||
+                  buf[e - 1] == 13) { e -= 1 }
+    if s >= e || buf[s] == '#' { continue }
+    eq := s
+    for eq < e && buf[eq] != '=' { eq += 1 }
+    if eq >= e { ret false }
+    ke := eq
+    for ke > s && buf[ke - 1] == ' ' { ke -= 1 }
+    vs := eq + 1
+    for vs < e && buf[vs] == ' ' { vs += 1 }
+    k := sub(buf, s, ke)
+    v := sub(buf, vs, e)
+    if slice_eq(k, "enabled") {
+      b := ghost_parse_bool(v)
+      if b < 0 { ret false }
+      ghost_enabled = b == 1
+    } else if slice_eq(k, "debounce_ms") {
+      d := ghost_parse_int(v)
+      if d < 0 || d > 5000 { ret false }
+      ghost_debounce_ms = d
+    } else if slice_eq(k, "min_prefix_chars") {
+      m := ghost_parse_int(v)
+      if m < 0 || m > 1000 { ret false }
+      ghost_min_prefix = m
+    } else if slice_eq(k, "elf_path") {
+      if !ghost_set_path(0, v) { ret false }
+    } else if slice_eq(k, "pack_path") {
+      if !ghost_set_path(1, v) { ret false }
+    } else if slice_eq(k, "timeout_ms") {
+      t := ghost_parse_int(v)
+      if t < 100 || t > 10000 { ret false }
+      ghost_timeout_ms = t
+    } else if slice_eq(k, "profile") {
+      if !ghost_apply_profile(v) { ret false }
+    } else if slice_eq(k, "format") {
+      f := ghost_parse_fmt(v)
+      if f < 0 { ret false }
+      ghost_fmt = f
+    } else if slice_eq(k, "cache_lam") {
+      c := ghost_parse_cache_milli(v)
+      if c < 0 { ret false }
+      ghost_cache_milli = c
+    } else if slice_eq(k, "push") {
+      b := ghost_parse_bool(v)
+      if b < 0 { ret false }
+      ghost_push = b == 1
+    } else {
+      ret false
+    }
+  }
+  ret true
+}
+fn load_ghost_config() !io {
+  ghost_config_defaults()
+  home := getenv("HOME\0")
+  if home != 0 {
+    hn := copy_cstr(ghost_path_buf, home)
+    pn := append_to(ghost_path_buf, hn,
+                    "/.config/tok-ide/ghost.conf")
+    mark := arena_mark()
+    got := readfile(sub(ghost_path_buf, 0, pn))
+    ok := true
+    if len(got) > 0 { ok = parse_ghost_config(got, len(got)) }
+    arena_reset(mark)
+    if !ok {
+      ghost_config_defaults()
+      set_status("ghost config bad - autocomplete off (check ~/.config/tok-ide/ghost.conf)")
+      ret
+    }
+  }
+  ptr := getenv("TOK_IDE_AI\0")
+  if ptr != 0 {
+    n := copy_cstr(ghost_env_buf, ptr)
+    b := ghost_parse_bool(sub(ghost_env_buf, 0, n))
+    if b < 0 {
+      ghost_config_defaults()
+      set_status("TOK_IDE_AI not understood - autocomplete off (use 1 or 0)")
+      ret
+    }
+    ghost_enabled = b == 1
+  }
+  // Env elf/pack/timeout override the file, strict too.
+  eptr := getenv("TOK_IDE_AI_ELF\0")
+  if eptr != 0 {
+    n := copy_cstr(ghost_env_buf, eptr)
+    if !ghost_set_path(0, sub(ghost_env_buf, 0, n)) {
+      ghost_config_defaults()
+      set_status("TOK_IDE_AI_ELF unsafe path - autocomplete off")
+      ret
+    }
+  }
+  pptr := getenv("TOK_IDE_AI_PACK\0")
+  if pptr != 0 {
+    n := copy_cstr(ghost_env_buf, pptr)
+    if !ghost_set_path(1, sub(ghost_env_buf, 0, n)) {
+      ghost_config_defaults()
+      set_status("TOK_IDE_AI_PACK unsafe path - autocomplete off")
+      ret
+    }
+  }
+  tptr := getenv("TOK_IDE_AI_TIMEOUT_MS\0")
+  if tptr != 0 {
+    n := copy_cstr(ghost_env_buf, tptr)
+    t := ghost_parse_int(sub(ghost_env_buf, 0, n))
+    if t < 100 || t > 10000 {
+      ghost_config_defaults()
+      set_status("TOK_IDE_AI_TIMEOUT_MS bad - autocomplete off (100..10000)")
+      ret
+    }
+    ghost_timeout_ms = t
+  }
+  // Env profile/format/cache override the file, strict
+  // too (profile first, then individual overrides).
+  prptr := getenv("TOK_IDE_AI_PROFILE\0")
+  if prptr != 0 {
+    n := copy_cstr(ghost_env_buf, prptr)
+    if !ghost_apply_profile(sub(ghost_env_buf, 0, n)) {
+      ghost_config_defaults()
+      set_status("TOK_IDE_AI_PROFILE bad - autocomplete off (psm or l2r-cache)")
+      ret
+    }
+  }
+  fptr := getenv("TOK_IDE_AI_FORMAT\0")
+  if fptr != 0 {
+    n := copy_cstr(ghost_env_buf, fptr)
+    f := ghost_parse_fmt(sub(ghost_env_buf, 0, n))
+    if f < 0 {
+      ghost_config_defaults()
+      set_status("TOK_IDE_AI_FORMAT bad - autocomplete off (psm, spm or l2r)")
+      ret
+    }
+    ghost_fmt = f
+  }
+  cptr := getenv("TOK_IDE_AI_CACHE_LAM\0")
+  if cptr != 0 {
+    n := copy_cstr(ghost_env_buf, cptr)
+    c := ghost_parse_cache_milli(sub(ghost_env_buf, 0, n))
+    if c < 0 {
+      ghost_config_defaults()
+      set_status("TOK_IDE_AI_CACHE_LAM bad - autocomplete off (0..1)")
+      ret
+    }
+    ghost_cache_milli = c
+  }
+  puptr := getenv("TOK_IDE_AI_PUSH\0")
+  if puptr != 0 {
+    n := copy_cstr(ghost_env_buf, puptr)
+    b := ghost_parse_bool(sub(ghost_env_buf, 0, n))
+    if b < 0 {
+      ghost_config_defaults()
+      set_status("TOK_IDE_AI_PUSH bad - autocomplete off (use 1 or 0)")
+      ret
+    }
+    ghost_push = b == 1
+  }
+  if ghost_enabled {
+    if ghost_discover() {
+      ghost_status_on()
+    } else {
+      ghost_unavail_told = true
+      set_status("ghost unavailable: no elf/pack found (set TOK_IDE_AI_ELF / TOK_IDE_AI_PACK)")
+    }
+  }
+  ghost_snapshot()
+}
+
 // ----- clipboard (X CLIPBOARD selection ownership) -----
 fn clip_target_ok(target:i64) -> bool {
   ret target == atom_targets || target == atom_utf8 ||
@@ -1552,6 +2725,14 @@ fn draw() !io {
   eh := editor_h()
   fill(ex, ey, 1, eh + bottom_h(), C_HOVER)
   visible := editor_visible()
+  // Round AK: virtual ghost rows (0 unless push on + ghost
+  // showing) are inserted once, right after the cursor
+  // line; drawn counts display rows, so pushed lines clip
+  // at the pane bottom like real growth.
+  gpush := ghost_push_rows(visible,
+                          line_of(cursor) - scroll_line)
+  gcline := line_of(cursor)
+  ginserted := false
   line := 0
   i := 0
   drawn := 0
@@ -1559,6 +2740,11 @@ fn draw() !io {
     start := i
     for i < text_len && text[i] != 10 { i += 1 }
     if line >= scroll_line {
+      if gpush > 0 && !ginserted && line > gcline {
+        drawn += gpush
+        ginserted = true
+      }
+      if drawn < visible {
       ly := ey + 8 + font_ascent + drawn * line_h
       draw_int(ex + 8, ly, line + 1, C_MUTED)
       // Selection highlight (calm indigo) behind the text.
@@ -1581,9 +2767,70 @@ fn draw() !io {
       }
       draw_code_line(ex + 44, ly, start, i)
       drawn += 1
+      }
     }
     line += 1
     i += 1
+  }
+  // Ghost (flag off by default; round AI multi-line):
+  // up to 6 lines, C_MUTED, clipped to the editor pane
+  // and to the rows left below the cursor. Line 0 starts
+  // at the cursor column, later lines at the editor text
+  // margin (their own leading spaces carry the indent;
+  // a tab advances 2 columns, matching Tab indent). Each
+  // line gets an editor-bg fill behind the ghost text
+  // only, so the real text it overdraws does not show
+  // through mid-word; real text past the ghost still
+  // shows. "..." marks lines cut by the cap/rows.
+  // All reversible defaults flagged for Erin.
+  // Display-only, allocates nothing, same as draw().
+  if ghost_visible() {
+    gline := line_of(cursor) - scroll_line
+    grender := ghost_render_lines(visible, gline)
+    for gk in 0..grender {
+      gstart := ghost_line_start(gk)
+      glen := ghost_line_len_at(gk)
+      gx := ex + 44
+      if gk == 0 { gx = ex + 44 + col_of(cursor) * char_w }
+      gy := ey + 8 + font_ascent + (gline + gk) * line_h
+      gmax := (ex + ew - gx) / char_w
+      if gmax < 0 { gmax = 0 }
+      gshown := glen
+      if gshown > gmax { gshown = gmax }
+      if gshown > 0 {
+        gcols := gshown
+        for gj in 0..gshown {
+          if ghost_buf[gstart + gj] == 9 { gcols += 1 }
+        }
+        gfill := gcols * char_w
+        if gx + gfill > ex + ew { gfill = ex + ew - gx }
+        fill(gx, gy - font_ascent, gfill, line_h - 4, C_BG)
+        gcx := gx
+        gseg := gstart
+        for gj in 0..gshown {
+          if ghost_buf[gstart + gj] == 9 {
+            if gstart + gj > gseg && gcx < ex + ew {
+              draw_buf(gcx, gy,
+                       sub(ghost_buf, gseg, gstart + gj),
+                       C_MUTED)
+            }
+            gcx += (gstart + gj - gseg) * char_w +
+                   2 * char_w
+            gseg = gstart + gj + 1
+          }
+        }
+        if gstart + gshown > gseg && gcx < ex + ew {
+          draw_buf(gcx, gy,
+                   sub(ghost_buf, gseg, gstart + gshown),
+                   C_MUTED)
+        }
+        if gk == grender - 1 &&
+           ghost_render_truncated(visible, gline) &&
+           gx + (gcols + 3) * char_w <= ex + ew {
+          draw_str(gx + gcols * char_w, gy, "...", C_MUTED)
+        }
+      }
+    }
   }
   // cursor
   cline := line_of(cursor) - scroll_line
@@ -1967,8 +3214,8 @@ fn prompt_key(keysym:i64, ctrl:bool, c:u8) !io {
 // One editor key, split out so --selftest can drive it
 // headless. Returns false when the IDE should quit.
 // c is the typed byte (0 if none).
-fn editor_key(keysym:i64, ctrl:bool, shift:bool, alt:bool,
-              c:u8) -> bool !io {
+fn editor_key_inner(keysym:i64, ctrl:bool, shift:bool,
+                    alt:bool, c:u8) -> bool !io {
   if alt && keysym == 0xff51 { jump_back(); ret true }
   if ctrl {
     k := keysym
@@ -2067,6 +3314,38 @@ fn editor_key(keysym:i64, ctrl:bool, shift:bool, alt:bool,
   if c >= 32 && c < 127 { insert_byte(c) }
   ret true
 }
+// Ghost bindings are conditional on a visible ghost
+// (reversible default flagged for Erin): Tab accepts
+// whole, Esc dismisses first, Ctrl+Right accepts one word
+// -- only while a ghost shows. No ghost (flag off, the
+// default) and every key does exactly what it always did:
+// Tab indents, Esc closes panel/clears selection,
+// Ctrl+Right word-jumps. Shift+Tab / Ctrl+Shift+Right
+// keep outdent / extend-selection even with a ghost.
+fn editor_key(keysym:i64, ctrl:bool, shift:bool, alt:bool,
+              c:u8) -> bool !io {
+  if ghost_visible() {
+    if keysym == 0xff09 && !ctrl && !shift && !alt {
+      ghost_accept()
+      ret true
+    }
+    if keysym == 0xff1b && !ctrl && !alt {
+      ghost_dismiss()
+      ret true
+    }
+    if ctrl && !shift && keysym == 0xff53 {
+      ghost_accept_partial_word()
+      ret true
+    }
+  }
+  had_ghost := ghost_visible()
+  head := u8(0)
+  if had_ghost { head = ghost_buf[0] }
+  ghost_at := ghost_cursor
+  ok := editor_key_inner(keysym, ctrl, shift, alt, c)
+  if ok { ghost_after_change(c, had_ghost, head, ghost_at) }
+  ret ok
+}
 // Returns false when the IDE should quit.
 fn handle_key() -> bool !io {
   put_i64(keysym_buf, 0, 0)
@@ -2099,20 +3378,21 @@ fn handle_key() -> bool !io {
   ret true
 }
 fn editor_pos_at(x:i64, y:i64) -> i64 {
-  line := scroll_line + (y - editor_y() - 8) / line_h
+  line := ghost_click_line((y - editor_y() - 8) / line_h,
+                           editor_visible())
   if line < 0 { line = 0 }
   col := (x - editor_x() - 44) / char_w
   if col < 0 { col = 0 }
   ret pos_of_line_col(line, col)
 }
-fn handle_motion(x:i64, y:i64, state:i64) {
+fn handle_motion_inner(x:i64, y:i64, state:i64) {
   if !dragging { ret }
   if state % 512 < 256 { ret }
   cursor = editor_pos_at(x, y)
   break_coalesce()
 }
-fn handle_button(x:i64, y:i64, button:i64, time:i64,
-                 state:i64) !io {
+fn handle_button_inner(x:i64, y:i64, button:i64, time:i64,
+                       state:i64) !io {
   if button == 4 || button == 5 {
     delta := 3
     if button == 5 { delta = 0 - 3 }
@@ -2212,6 +3492,17 @@ fn handle_button(x:i64, y:i64, button:i64, time:i64,
     dragging = true
     break_coalesce()
   }
+}
+// Mouse cursor moves/selection invalidate the ghost (and
+// re-arm debounce) through the same change hook as keys.
+fn handle_motion(x:i64, y:i64, state:i64) !io {
+  handle_motion_inner(x, y, state)
+  ghost_after_change(0, false, 0, 0 - 1)
+}
+fn handle_button(x:i64, y:i64, button:i64, time:i64,
+                 state:i64) !io {
+  handle_button_inner(x, y, button, time, state)
+  ghost_after_change(0, false, 0, 0 - 1)
 }
 
 // ---------------------------------------------------------- screenshot
@@ -4168,6 +5459,444 @@ fn selftest() -> i64 !io {
   check("long-session-redraw-goto-pack-no-alloc",
         arena_mark() == long_mark && xn > 0)
   sel_anchor = 0 - 1
+  // ----- loop wakeup (slice 2, feature absent) -----
+  check("wake-default-disarmed", wake_deadline_ms == 0 - 1)
+  check("wake-wait-disarmed-blocks",
+        wake_wait_ms(1000, 0 - 1) == 0 - 1)
+  check("wake-wait-clock-failed-blocks",
+        wake_wait_ms(0 - 1, 2000) == 0 - 1)
+  check("wake-wait-capped-5ms", wake_wait_ms(1000, 1250) == 5)
+  check("wake-wait-short", wake_wait_ms(1000, 1003) == 3)
+  check("wake-wait-due", wake_wait_ms(1000, 1000) == 0 &&
+        wake_wait_ms(1001, 1000) == 0)
+  check("wake-deadline-math",
+        wake_deadline_for(1000, 250) == 1250 &&
+        wake_deadline_for(1000, 0 - 1) == 0 - 1 &&
+        wake_deadline_for(0 - 1, 250) == 0 - 1)
+  t0 := now_ms()
+  check("wake-clock-monotonic", t0 > 0 && now_ms() >= t0)
+  fires0 := wake_fires
+  check("wake-poll-disarmed-quiet",
+        !wake_poll() && wake_fires == fires0)
+  wake_arm(60000)
+  check("wake-armed-not-due",
+        wake_deadline_ms > now_ms() && !wake_poll() &&
+        wake_deadline_ms >= 0)
+  wake_disarm()
+  wake_arm(0)
+  check("wake-fires-once",
+        wake_poll() && wake_fires == fires0 + 1 &&
+        wake_deadline_ms == 0 - 1 && !wake_poll())
+  wake_arm(0 - 5)
+  check("wake-negative-delay-disarms",
+        wake_deadline_ms == 0 - 1)
+  // ----- idle redraw wake (round AF) -----
+  check("redraw-noexpose-never",
+        !event_marks_redraw(14, 0) &&
+        !event_marks_redraw(13, 0) &&
+        !event_marks_redraw(19, 0))
+  check("redraw-expose-final-only",
+        event_marks_redraw(12, 0) &&
+        !event_marks_redraw(12, 2))
+  check("redraw-input-events",
+        event_marks_redraw(2, 0) && event_marks_redraw(4, 0) &&
+        event_marks_redraw(22, 0) && event_marks_redraw(33, 0))
+  // ----- ghost state machine (slice 3, stub, flag off) -----
+  check("ghost-default-off",
+        !ghost_enabled && ghost_len == 0 && !ghost_armed)
+  gcfg := "enabled=1\ndebounce_ms=100\nmin_prefix_chars=2\n"
+  check("ghost-config-parse",
+        parse_ghost_config(gcfg, len(gcfg)) && ghost_enabled &&
+        ghost_debounce_ms == 100 && ghost_min_prefix == 2)
+  gbad1 := "bogus=1\n"
+  gbad2 := "enabled=maybe\n"
+  gbad3 := "debounce_ms=-5\n"
+  check("ghost-config-strict",
+        !parse_ghost_config(gbad1, len(gbad1)) &&
+        !parse_ghost_config(gbad2, len(gbad2)) &&
+        !parse_ghost_config(gbad3, len(gbad3)))
+  ghost_config_defaults()
+  check("ghost-config-defaults",
+        !ghost_enabled && ghost_debounce_ms == 250 &&
+        ghost_min_prefix == 3)
+  // scratch buffer: cursor after 41
+  text_len = copy_to(text, "s := 41\n")
+  cursor = 7
+  sel_anchor = 0 - 1
+  undo_clear()
+  dirty = false
+  ghost_reset_state()
+  ghost_arm_at(1000)
+  check("ghost-disabled-never-arms",
+        !ghost_armed && ghost_begin(9999) == 0 - 1 &&
+        ghost_requests == 0)
+  ghost_set_enabled(true)
+  ghost_arm_at(1000)
+  check("ghost-debounce-not-due",
+        ghost_begin(1100) == 0 - 1 && ghost_armed)
+  gtoken := ghost_begin(1250)
+  check("ghost-begin-token", gtoken >= 0 && !ghost_armed)
+  check("ghost-complete-shows-display-only",
+        ghost_complete(gtoken, " + 1") && ghost_visible() &&
+        ghost_first_line_len() == 4 &&
+        buf_eq(text, text_len, "s := 41\n") && !dirty)
+  // Tab accepts only while visible; one undo delta.
+  editor_key(0xff09, false, false, false, 9)
+  check("ghost-tab-accepts",
+        buf_eq(text, text_len, "s := 41 + 1\n") &&
+        cursor == 11 && ghost_len == 0 && ghost_accepted == 1)
+  do_undo()
+  check("ghost-accept-one-undo",
+        buf_eq(text, text_len, "s := 41\n"))
+  cursor = 7
+  sel_anchor = 0 - 1
+  ghost_snapshot()
+  // Tab with no ghost indents exactly as before.
+  editor_key(0xff09, false, false, false, 9)
+  check("ghost-tab-no-ghost-indents",
+        buf_eq(text, text_len, "s := 41  \n") && cursor == 9)
+  do_undo()
+  cursor = 7
+  sel_anchor = 0 - 1
+  ghost_snapshot()
+  // Esc dismisses first and does not re-arm.
+  ghost_arm_at(2000)
+  ghost_complete(ghost_begin(3000), " + 1")
+  editor_key(0xff1b, false, false, false, 0)
+  check("ghost-esc-dismisses-no-rearm",
+        ghost_len == 0 && !ghost_armed &&
+        wake_deadline_ms == 0 - 1 && ghost_dismissed == 1)
+  // Ctrl+Right accepts one word at a time, rest stays.
+  ghost_arm_at(4000)
+  ghost_complete(ghost_begin(5000), " + 1 + 2")
+  editor_key(0xff53, true, false, false, 0)
+  check("ghost-ctrl-right-word",
+        buf_eq(text, text_len, "s := 41 +\n") &&
+        ghost_visible() &&
+        buf_eq(ghost_buf, ghost_len, " 1 + 2"))
+  editor_key(0xff53, true, false, false, 0)
+  check("ghost-ctrl-right-word-2",
+        buf_eq(text, text_len, "s := 41 + 1\n") &&
+        buf_eq(ghost_buf, ghost_len, " + 2"))
+  ghost_dismiss()
+  text_len = copy_to(text, "s := 41\n")
+  cursor = 7
+  sel_anchor = 0 - 1
+  undo_clear()
+  ghost_reset_state()
+  // Typing the ghost head consumes it; a mismatch
+  // invalidates and re-arms.
+  ghost_arm_at(6000)
+  ghost_complete(ghost_begin(7000), " + 1")
+  editor_key(32, false, false, false, ' ')
+  check("ghost-typing-consumes-head",
+        buf_eq(text, text_len, "s := 41 \n") &&
+        ghost_visible() && buf_eq(ghost_buf, ghost_len, "+ 1"))
+  editor_key(120, false, false, false, 'x')
+  check("ghost-mismatch-invalidates-arms",
+        ghost_len == 0 && ghost_armed)
+  ghost_disarm()
+  text_len = copy_to(text, "s := 41\n")
+  cursor = 7
+  sel_anchor = 0 - 1
+  undo_clear()
+  ghost_reset_state()
+  // Stale token (edit mid-flight) never shows.
+  ghost_arm_at(8000)
+  stale_token := ghost_begin(9000)
+  ghost_invalidate()
+  stale0 := ghost_stale
+  check("ghost-stale-discarded",
+        !ghost_complete(stale_token, "zzz") &&
+        ghost_len == 0 && ghost_stale == stale0 + 1)
+  // Suppression: empty, whitespace, leaked fim, >512.
+  supp0 := ghost_suppressed_n
+  ghost_arm_at(10000)
+  ghost_complete(ghost_begin(11000), "")
+  ghost_arm_at(12000)
+  ghost_complete(ghost_begin(13000), "   ")
+  ghost_arm_at(14000)
+  ghost_complete(ghost_begin(15000), "<fim_mid>x")
+  for i in 0..600 { ai_text_buf[i] = 'a' }
+  ghost_arm_at(16000)
+  ghost_complete(ghost_begin(17000), sub(ai_text_buf, 0, 513))
+  check("ghost-suppression",
+        ghost_len == 0 && ghost_suppressed_n == supp0 + 4)
+  // Selection present: no ghost, Tab still indents.
+  ghost_arm_at(18000)
+  ghost_complete(ghost_begin(19000), " + 1")
+  sel_anchor = 0
+  check("ghost-hidden-with-selection", !ghost_visible())
+  editor_key(0xff09, false, false, false, 9)
+  check("ghost-tab-selection-indents",
+        text_len == 10 && ghost_len == 0)
+  text_len = copy_to(text, "s := 41\n")
+  cursor = 7
+  sel_anchor = 0 - 1
+  undo_clear()
+  ghost_reset_state()
+  // Min prefix: too-short prefix disarms, no request.
+  cursor = 2
+  ghost_snapshot()
+  ghost_arm_at(20000)
+  req0 := ghost_requests
+  check("ghost-min-prefix-disarms",
+        ghost_begin(21000) == 0 - 1 && !ghost_armed &&
+        ghost_requests == req0)
+  cursor = 7
+  ghost_snapshot()
+  // Multi-line ghost (round AI): line geometry, Tab
+  // still takes all of it in one undo delta.
+  ghost_arm_at(22000)
+  ghost_complete(ghost_begin(23000), " + 1\n  print(s)")
+  check("ghost-multiline-geometry",
+        ghost_first_line_len() == 4 && ghost_visible() &&
+        ghost_line_count() == 2 &&
+        ghost_line_start(1) == 5 &&
+        ghost_line_len_at(0) == 4 &&
+        ghost_line_len_at(1) == 10 &&
+        ghost_line_start(2) == 0 - 1 &&
+        ghost_render_lines(20, 0) == 2 &&
+        !ghost_render_truncated(20, 0))
+  editor_key(0xff09, false, false, false, 9)
+  check("ghost-tab-accepts-multiline",
+        contains(text, text_len, "41 + 1\n  print(s)"))
+  do_undo()
+  // Render cap: 7 lines render 6, fewer near the pane
+  // bottom, none off-pane; truncation is reported.
+  text_len = copy_to(text, "s := 41\n")
+  cursor = 7
+  sel_anchor = 0 - 1
+  undo_clear()
+  ghost_reset_state()
+  ghost_arm_at(23500)
+  ghost_complete(ghost_begin(24000),
+                 "a\nb\nc\nd\ne\nf\ng")
+  check("ghost-multiline-render-cap",
+        ghost_line_count() == 7 &&
+        ghost_render_lines(20, 0) == 6 &&
+        ghost_render_truncated(20, 0) &&
+        ghost_render_lines(20, 18) == 2 &&
+        ghost_render_lines(20, 20) == 0 &&
+        ghost_render_lines(20, 0 - 1) == 0 &&
+        ghost_line_len_at(6) == 1)
+  ghost_dismiss()
+  // Trailing newline adds no empty rendered line; empty
+  // ghost has no lines at all.
+  ghost_arm_at(24500)
+  ghost_complete(ghost_begin(25000), " + 1\n")
+  check("ghost-multiline-trailing-newline",
+        ghost_line_count() == 1 &&
+        ghost_render_lines(20, 0) == 1 &&
+        ghost_line_start(1) == 0 - 1)
+  ghost_dismiss()
+  check("ghost-multiline-empty",
+        ghost_line_count() == 0 &&
+        ghost_render_lines(20, 0) == 0 &&
+        ghost_line_len_at(0) == 0)
+  // Ghost helpers allocate nothing (draw-path discipline).
+  gmark := arena_mark()
+  for i in 0..2000 {
+    if ghost_visible() { gmark = 0 - 1 }
+    if ghost_first_line_len() != 0 { gmark = 0 - 1 }
+    if ghost_line_count() != 0 { gmark = 0 - 1 }
+    if ghost_render_lines(20, 0) != 0 { gmark = 0 - 1 }
+    if ghost_word_len(" + 1", 4) != 2 { gmark = 0 - 1 }
+  }
+  check("ghost-helpers-no-alloc", arena_mark() == gmark)
+  // ----- slice 4: elf backend guards (round AG) -----
+  check("ghost-path-ok",
+        ghost_path_ok("/a/b/tok_ai_mini_q2.elf") &&
+        ghost_path_ok("../tok-ai-model/x.int8.bin") &&
+        ghost_path_ok("~/x.elf"))
+  check("ghost-path-unsafe-rejected",
+        !ghost_path_ok("/a/b;rm -rf") &&
+        !ghost_path_ok("/a/b c.elf") &&
+        !ghost_path_ok("$(id)") &&
+        !ghost_path_ok("/a/'q'.elf") &&
+        !ghost_path_ok(""))
+  check("ghost-timeout-decision",
+        !ghost_inflight_expired(1000, 0, 2000) &&
+        ghost_inflight_expired(2000, 0, 2000) &&
+        ghost_inflight_expired(5000, 1000, 2000) &&
+        !ghost_inflight_expired(0 - 1, 0, 2000))
+  // Command shape: gen files, PSM cap16, empty side "-",
+  // backgrounded, exit code recorded. No user text in it.
+  ghost_elf_len = copy_to(ghost_elf_buf, "/x/q2.elf")
+  ghost_pack_len = copy_to(ghost_pack_buf, "/x/p.bin")
+  cn4 := ghost_build_cmd(42, 7, true, false)
+  check("ghost-cmd-shape",
+        contains(ghost_cmd_buf, cn4,
+                 "/x/q2.elf --greedy-fim /x/p.bin ") &&
+        contains(ghost_cmd_buf, cn4,
+                 "/tmp/tok-ide-ghost-42-7-pre - 16 psm 4 0") &&
+        contains(ghost_cmd_buf, cn4,
+                 "echo $? > /tmp/tok-ide-ghost-42-7-code") &&
+        contains(ghost_cmd_buf, cn4, ") &"))
+  check("ghost-basename",
+        ghost_basename_start("/a/b/p.bin", 10) == 5 &&
+        ghost_basename_start("p.bin", 5) == 0)
+  // Config: slice-4 keys parse, bad timeout/path strict.
+  gcfg4 := "enabled=1\nelf_path=/x/q2.elf\npack_path=/x/p.bin\ntimeout_ms=1500\n"
+  check("ghost-config-slice4",
+        parse_ghost_config(gcfg4, len(gcfg4)) &&
+        ghost_timeout_ms == 1500 && ghost_elf_explicit &&
+        ghost_pack_explicit &&
+        buf_eq(ghost_elf_buf, ghost_elf_len, "/x/q2.elf"))
+  gbad4 := "timeout_ms=50\n"
+  gbad5 := "elf_path=/x/a b.elf\n"
+  check("ghost-config-slice4-strict",
+        !parse_ghost_config(gbad4, len(gbad4)) &&
+        !parse_ghost_config(gbad5, len(gbad5)))
+  ghost_config_defaults()
+  check("ghost-config-slice4-defaults",
+        ghost_timeout_ms == 2000 && !ghost_backend_ok &&
+        ghost_elf_len == 0 && ghost_pack_len == 0 &&
+        ghost_fmt == 0 && ghost_cache_milli == 0)
+  // ----- round AJ: format/profile config -----
+  // Default command above stays "16 psm 4 0" byte-exact.
+  // L2R+cache is explicit opt-in only, named in status.
+  gprof := "enabled=1\nprofile=l2r-cache\n"
+  check("ghost-profile-l2r-cache",
+        parse_ghost_config(gprof, len(gprof)) &&
+        ghost_fmt == 2 && ghost_cache_milli == 80)
+  ghost_elf_len = copy_to(ghost_elf_buf, "/x/q2.elf")
+  ghost_pack_len = copy_to(ghost_pack_buf, "/x/p.bin")
+  cn5 := ghost_build_cmd(42, 8, true, true)
+  check("ghost-cmd-l2r-cache",
+        contains(ghost_cmd_buf, cn5,
+                 "/tmp/tok-ide-ghost-42-8-pre /tmp/tok-ide-ghost-42-8-suf 16 l2r 4 0.08"))
+  ghost_status_on()
+  check("ghost-status-names-profile",
+        contains(status_buf, status_len,
+                 "p.bin L2R+cache0.08 cap16"))
+  // Individual format/cache override the profile; lam
+  // prints trimmed (0.10 -> 0.1 in the command).
+  gfmt := "format=spm\ncache_lam=0.10\n"
+  check("ghost-format-cache-override",
+        parse_ghost_config(gfmt, len(gfmt)) &&
+        ghost_fmt == 1 && ghost_cache_milli == 100)
+  cn6 := ghost_build_cmd(42, 9, true, false)
+  check("ghost-cmd-spm-cache",
+        contains(ghost_cmd_buf, cn6, " 16 spm 4 0.1 > "))
+  // profile=psm resets both; cache edges parse exact.
+  greset := "profile=psm\n"
+  check("ghost-profile-psm-resets",
+        parse_ghost_config(greset, len(greset)) &&
+        ghost_fmt == 0 && ghost_cache_milli == 0 &&
+        ghost_parse_cache_milli("0") == 0 &&
+        ghost_parse_cache_milli("1") == 1000 &&
+        ghost_parse_cache_milli("0.008") == 8 &&
+        ghost_parse_cache_milli("0.08") == 80)
+  // Strict: unknown profile/format, out-of-range or
+  // over-precise lam all refuse (config bad = off).
+  gbad6 := "profile=l2r\n"
+  gbad7 := "format=fim\n"
+  gbad8 := "cache_lam=1.01\n"
+  gbad9 := "cache_lam=0.0800\n"
+  gbad10 := "cache_lam=-0.1\n"
+  check("ghost-profile-strict",
+        !parse_ghost_config(gbad6, len(gbad6)) &&
+        !parse_ghost_config(gbad7, len(gbad7)) &&
+        !parse_ghost_config(gbad8, len(gbad8)) &&
+        !parse_ghost_config(gbad9, len(gbad9)) &&
+        !parse_ghost_config(gbad10, len(gbad10)))
+  ghost_config_defaults()
+  check("ghost-profile-defaults-restored",
+        ghost_fmt == 0 && ghost_cache_milli == 0 &&
+        !ghost_enabled)
+  // ----- round AK: push-text-down prototype (flag off) --
+  check("ghost-push-default-off", !ghost_push)
+  gpush_cfg := "enabled=1\npush=1\n"
+  check("ghost-push-config",
+        parse_ghost_config(gpush_cfg, len(gpush_cfg)) &&
+        ghost_push)
+  gbad11 := "push=maybe\n"
+  check("ghost-push-strict",
+        !parse_ghost_config(gbad11, len(gbad11)))
+  ghost_config_defaults()
+  check("ghost-push-defaults-restored", !ghost_push)
+  // 3-line file, cursor end of line 2 (index 1), 2-line
+  // ghost: one virtual row; line below shifts, cursor
+  // line and above do not; click inverse maps the gap to
+  // the cursor line and below-gap rows back up.
+  ghost_set_enabled(true)
+  text_len = copy_to(text, "a := 1\ns := 41\nprint(s)\n")
+  cursor = 14
+  sel_anchor = 0 - 1
+  scroll_line = 0
+  undo_clear()
+  ghost_reset_state()
+  ghost_arm_at(36000)
+  ghost_complete(ghost_begin(37000), " + 1\n  print(s + 1)")
+  check("ghost-push-off-no-shift",
+        ghost_visible() && ghost_push_rows(20, 1) == 0 &&
+        ghost_row_shift(2, 20) == 0 &&
+        ghost_click_line(2, 20) == 2)
+  ghost_push = true
+  check("ghost-push-rows",
+        ghost_push_rows(20, 1) == 1 &&
+        ghost_row_shift(0, 20) == 0 &&
+        ghost_row_shift(1, 20) == 0 &&
+        ghost_row_shift(2, 20) == 1 &&
+        ghost_row_shift(9, 20) == 1)
+  check("ghost-push-click-inverse",
+        ghost_click_line(0, 20) == 0 &&
+        ghost_click_line(1, 20) == 1 &&
+        ghost_click_line(2, 20) == 1 &&
+        ghost_click_line(3, 20) == 2 &&
+        ghost_click_line(4, 20) == 3)
+  // Bottom of pane: render cap shrinks the push too (row
+  // 19 of 20 fits 1 ghost line, so nothing to push with).
+  check("ghost-push-bottom-clips",
+        ghost_push_rows(20, 19) == 0 &&
+        ghost_push_rows(20, 18) == 1)
+  // Accept is identical under push: one undo delta, real
+  // text only, virtual rows gone with the ghost.
+  editor_key(0xff09, false, false, false, 9)
+  check("ghost-push-tab-accepts",
+        contains(text, text_len, "41 + 1\n  print(s + 1)") &&
+        ghost_len == 0 && ghost_push_rows(20, 1) == 0)
+  do_undo()
+  ghost_push = false
+  ghost_dismiss()
+  scroll_line = 0
+  // Launch with no backend: fails clean, no ghost, counted.
+  ghost_set_enabled(true)
+  text_len = copy_to(text, "s := 41\n")
+  cursor = 7
+  sel_anchor = 0 - 1
+  ghost_reset_state()
+  ghost_snapshot()
+  ghost_arm_at(30000)
+  err0 := ghost_errors
+  tok4 := ghost_begin(31000)
+  check("ghost-launch-no-backend",
+        tok4 >= 0 && !ghost_launch(tok4) &&
+        ghost_len == 0 && ghost_pending_gen == 0 - 1 &&
+        ghost_inflight_gen == 0 - 1 &&
+        ghost_errors == err0 + 1)
+  // Per-request tokens: consecutive begins differ, and a
+  // superseded token completing late is stale.
+  ghost_arm_at(32000)
+  tok4a := ghost_begin(33000)
+  ghost_invalidate()
+  ghost_arm_at(34000)
+  tok4b := ghost_begin(35000)
+  stale4 := ghost_stale
+  check("ghost-per-request-token-stale",
+        tok4a >= 0 && tok4b > tok4a &&
+        !ghost_complete(tok4a, "late") &&
+        ghost_stale == stale4 + 1 && ghost_len == 0)
+  ghost_complete(tok4b, " + 2")
+  ghost_dismiss()
+  ghost_set_enabled(false)
+  ghost_config_defaults()
+  ghost_reset_state()
+  check("ghost-cleanup-off",
+        !ghost_enabled && ghost_len == 0 &&
+        ghost_fmt == 0 && ghost_cache_milli == 0 &&
+        wake_deadline_ms == 0 - 1)
   // leave no fake key/provider behind in this process
   ai_provider = 0
   ai_key_len = 0
@@ -4189,11 +5918,14 @@ fn selftest() -> i64 !io {
 fn main() -> i64 !io {
   demo := false
   demo_ai := false
+  demo_ghost := false
+  demo_ghost_multi := false
+  demo_ghost_push := false
   shot := ""
   i := 1
   for i < nargs() {
     a := arg(i)
-    if slice_eq(a, "--version") { print("tok-ide 0.3.1\n"); ret 0 }
+    if slice_eq(a, "--version") { print("tok-ide 0.4.0\n"); ret 0 }
     else if slice_eq(a, "--selftest") { ret selftest() }
     else if slice_eq(a, "--ai-test") {
       // One headless AI request (mock-server / on-box proof):
@@ -4210,7 +5942,76 @@ fn main() -> i64 !io {
       if ok { ret 0 }
       ret 1
     }
+    else if slice_eq(a, "--ghost-test") {
+      // One headless ghost request (slice-4 proof): config
+      // as usual, so flag off = backend never called and
+      // exit 1. TOK_IDE_AI=1 + discovered elf/pack prints
+      // the real ghost text, exit 0; timeout/elf failure
+      // prints the status line, exit 1.
+      load_ghost_config()
+      if !ghost_enabled {
+        // Bad config/profile names itself; plain off
+        // gets the how-to-turn-it-on line.
+        if status_len > 0 {
+          print(sub(status_buf, 0, status_len))
+          print("\n")
+        } else {
+          print("ghost off (TOK_IDE_AI=1 or ghost.conf enabled=1)\n")
+        }
+        ret 1
+      }
+      if !ghost_backend_ok {
+        print(sub(status_buf, 0, status_len))
+        print("\n")
+        ret 1
+      }
+      pre := ""
+      suf := ""
+      if i + 1 < nargs() { pre = arg(i + 1) }
+      if i + 2 < nargs() { suf = arg(i + 2) }
+      text_len = copy_to(text, pre)
+      cursor = text_len
+      text_len = append_to(text, text_len, suf)
+      sel_anchor = 0 - 1
+      ghost_snapshot()
+      ghost_arm_at(0)
+      ghost_poll_due()
+      waited := 0
+      for ghost_inflight_gen >= 0 &&
+          waited < ghost_timeout_ms + 2000 {
+        usleep(10000)
+        waited += 10
+        ghost_poll_inflight()
+      }
+      if ghost_len > 0 {
+        print(sub(ghost_buf, 0, ghost_len))
+        print("\n")
+        ret 0
+      }
+      print(sub(status_buf, 0, status_len))
+      print("\n")
+      ret 1
+    }
     else if slice_eq(a, "--demo") { demo = true }
+    else if slice_eq(a, "--demo-ghost") {
+      // Screenshot state: real ghost if elf/pack are
+      // discoverable, labelled stub otherwise.
+      demo = true
+      demo_ghost = true
+    }
+    else if slice_eq(a, "--demo-ghost-multi") {
+      // Round AI screenshot state: labelled multi-line
+      // stub, deterministic, probes/runs no backend.
+      demo = true
+      demo_ghost_multi = true
+    }
+    else if slice_eq(a, "--demo-ghost-push") {
+      // Round AK screenshot state: same labelled stub,
+      // push-text-down on for this demo only.
+      demo = true
+      demo_ghost_multi = true
+      demo_ghost_push = true
+    }
     else if slice_eq(a, "--demo-ai") {
       demo = true
       demo_ai = true
@@ -4243,6 +6044,7 @@ fn main() -> i64 !io {
   probe_base()
   load_example(0)
   load_ai_config()
+  load_ghost_config()
   dpy = XOpenDisplay(0)
   if dpy == 0 {
     eprint("tok-ide: cannot open display (is DISPLAY set? ")
@@ -4267,6 +6069,7 @@ fn main() -> i64 !io {
   put_i64(atom_buf, 0, wm_delete)
   XSetWMProtocols(dpy, win, addr(atom_buf), 1)
   gc = XCreateGC(dpy, win, 0, 0)
+  XSetGraphicsExposures(dpy, gc, 0)
   // TOK_IDE_FONT overrides the X font (e.g. 9x15 on a big
   // display); layout derives from the loaded font's metrics.
   font_name := alloc(u8, 128)
@@ -4315,6 +6118,59 @@ fn main() -> i64 !io {
       cursor = sel_at + 3
       set_status("selected fib - Ctrl+C copy, F12 definition, Ctrl+Z undo")
     }
+    if demo_ghost_multi {
+      ghost_set_enabled(true)
+      ghost_push = demo_ghost_push
+      text_len = copy_to(text,
+        "fn main() !io {\n  s := 41\n  print(s)\n}\n")
+      cursor = find_sub(text, text_len, "41", 0) + 2
+      sel_anchor = 0 - 1
+      undo_clear()
+      ghost_snapshot()
+      ghost_arm_at(0)
+      token := ghost_begin(1000)
+      if token >= 0 {
+        ghost_complete(token, ghost_stub_multi_text())
+      }
+      if demo_ghost_push {
+        set_status("ghost push-down stub (demo) - Tab accept, Esc dismiss")
+      } else {
+        set_status("ghost multi-line stub (demo) - Tab accept, Esc dismiss")
+      }
+    }
+    if demo_ghost {
+      // Drive the real state machine + elf backend when
+      // discoverable (wait for the subprocess, bounded by
+      // the ghost timeout); labelled stub otherwise.
+      ghost_set_enabled(true)
+      text_len = copy_to(text,
+        "fn main() !io {\n  s := 41\n  print(s)\n}\n")
+      cursor = find_sub(text, text_len, "41", 0) + 2
+      sel_anchor = 0 - 1
+      undo_clear()
+      ghost_snapshot()
+      ghost_arm_at(0)
+      if ghost_discover() {
+        ghost_poll_due()
+        waited := 0
+        for ghost_inflight_gen >= 0 &&
+            waited < ghost_timeout_ms + 2000 {
+          usleep(10000)
+          waited += 10
+          ghost_poll_inflight()
+        }
+      }
+      if ghost_len == 0 {
+        ghost_arm_at(0)
+        token := ghost_begin(100000)
+        if token >= 0 {
+          ghost_complete(token, ghost_stub_text())
+        }
+        set_status("ghost stub (no elf/pack found) - Tab accept, Esc dismiss")
+      } else {
+        ghost_status_on()
+      }
+    }
     if demo_ai {
       // Screenshot state: panel open, deliberately no-key,
       // whatever config this machine happens to have.
@@ -4340,8 +6196,34 @@ fn main() -> i64 !io {
     ret 0
   }
   draw()
+  need_draw := false
   running := true
   for running {
+    // Wakeup slice: only when a deadline is armed and no X
+    // event is already queued. Disarmed (today, always) this
+    // is one compare (&& short-circuits) and the loop blocks
+    // in XNextEvent as before -- no added wakeups, event
+    // handling unchanged.
+    // Armed: sleep to the deadline in <=5 ms slices, then
+    // fire. Queued events always win over the deadline.
+    if wake_deadline_ms >= 0 && XPending(dpy) == 0 {
+      wait := wake_wait_ms(now_ms(), wake_deadline_ms)
+      if wait > 0 {
+        usleep(i32(wait * 1000))
+        continue
+      }
+      if wait == 0 {
+        // Debounce elapsed or result poll due: launch/poll
+        // the elf backend and draw once, then block again
+        // (poll re-arms the wakeup while in flight).
+        wake_poll()
+        ghost_poll_due()
+        draw()
+        need_draw = false
+        continue
+      }
+      wake_disarm()  // clock failed: never spin, block below
+    }
     XNextEvent(dpy, ev)
     etype := get_i32(ev, 0)
     if etype == 2 {
@@ -4372,11 +6254,17 @@ fn main() -> i64 !io {
     } else if etype == 33 {
       if get_i64(ev, 56) == wm_delete { running = false }
     }
-    // Coalesce: drain queued events before redrawing, and
-    // ignore non-final Expose events (count > 0 means more
-    // are coming). An Expose storm must not spin draw().
-    if running && XPending(dpy) == 0 {
-      if etype != 12 || get_i32(ev, 56) == 0 { draw() }
+    // Coalesce: drain queued events before redrawing.
+    // Only events that can change the screen mark need_draw
+    // (round AF: NoExpose/GraphicsExpose and other
+    // unhandled types never redraw, so no event the server
+    // generates on its own can spin draw() at idle).
+    if event_marks_redraw(etype, get_i32(ev, 56)) {
+      need_draw = true
+    }
+    if running && need_draw && XPending(dpy) == 0 {
+      draw()
+      need_draw = false
     }
   }
   XCloseDisplay(dpy)

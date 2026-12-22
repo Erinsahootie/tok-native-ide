@@ -5,6 +5,106 @@ bugfixes, minor = bigger features, major = breaking), family
 version recorded in `VERSION`. Full family changelog:
 tok-lang `CHANGELOG.md`.
 
+## 0.4.0 — 2026-12-22
+
+Family minor bump to 0.4.0. Ghost autocomplete ships
+flag-off by default (push-text-down also off); nothing
+probes or runs until explicitly enabled.
+
+- Ghost push-text-down prototype (round AK 2026-12-22):
+  `push=1` / `TOK_IDE_AI_PUSH=1`, **default off** (round-AI
+  overdraw unchanged, demo screenshot pixel-identical).
+  Ghost lines 2+ become virtual rows: real lines below
+  the cursor + their numbers shift down, clip at pane
+  bottom, shift back on accept/dismiss; click inverse
+  maps virtual rows to the cursor line and below-rows
+  back up. Pure allocation-free geometry
+  (`ghost_push_rows`/`ghost_row_shift`/`ghost_click_line`),
+  strict config (bad = off + named reason), status names
+  `push` only when on. `--demo-ghost-push` labelled stub
+  (`ghost-push.png`). Selftest 207→216 PASS. Flag off
+  by default. Overdraw-vs-push + suffix behaviour
+  are Erin's feel call. Quiet-latency round skipped
+  again (load1 > 1).
+
+- Multi-line ghost render + format/profile config
+  (rounds AI+AJ 2026-12-22): quiet-latency round skipped
+  (sandbox load1 ~2.0 > 1, numbers would not be quiet).
+  AI: up to 6 ghost lines render (was first-line only) —
+  line 1 at the cursor, later lines at the editor margin
+  with their own indent (tab = 2 cols), clipped to pane
+  width and rows below the cursor, `...` when cut,
+  editor-bg fill behind ghost text only; pure
+  allocation-free line geometry, Tab still accepts all
+  in one undo delta. `--demo-ghost-multi` labelled stub
+  screenshot (`ghost-multi.png`); real L2R ghost shot
+  `ghost-l2r-cache.png`. AJ: `profile=` / `format=` /
+  `cache_lam=` in ghost.conf + `TOK_IDE_AI_PROFILE` /
+  `TOK_IDE_AI_FORMAT` / `TOK_IDE_AI_CACHE_LAM` env,
+  strict (bad = off + named reason, `--ghost-test`
+  prints it). Default unchanged PSM + cache 0 (command
+  byte-identical `16 psm 4 0`); `profile=l2r-cache`
+  (round-Q L2R + cache lam=0.08) is explicit opt-in
+  only, status bar names pack + profile. Real-elf proof
+  both profiles; flag-off still probes/runs nothing.
+  Selftest 196→207 PASS. Flag off by default.
+  Default flip + render feel still Erin's call.
+- Ghost elf subprocess (slice 4, round AG 2026-12-22):
+  real Q2 backend behind the slice-3 state machine, flag
+  still **off by default** and flag-off probes/runs
+  nothing. Background `--greedy-fim` (PSM cap16,
+  no_repeat 4) with per-pid-per-gen /tmp prefix/suffix/
+  result files (user text never in the shell command;
+  elf/pack paths charset-validated), 25 ms result poll on
+  the loop wakeup, 2000 ms default timeout abandoning the
+  generation (late results never show; per-request tokens
+  discard stale), discovery via `elf_path=`/`pack_path=`
+  or `TOK_IDE_AI_ELF`/`TOK_IDE_AI_PACK` (explicit missing
+  = unavailable, no silent model switch) else candidate
+  names beside the IDE / `../tok-ai-model/` /
+  `~/.config/tok-ide/`, status line names the live pack.
+  `--ghost-test <prefix> [suffix]` headless proof;
+  `--demo-ghost` shows the real ghost when discoverable
+  (labelled stub otherwise). Selftest 186→196 PASS.
+  Flag off by default. On-box latency/feel Erin's.
+
+- Ghost state machine, stub backend (slice 3, round AE
+  2026-12-22): mirrors `ide_host.py` GhostSession in
+  `ide.tok` — flag **off by default** (`TOK_IDE_AI=1` or
+  `~/.config/tok-ide/ghost.conf` `enabled=1`; strict parse,
+  bad config = off + status line, `TOK_IDE_AI=0` kill
+  switch), 250 ms debounce on the slice-2 wakeup,
+  generation-token stale guard, suppression
+  (empty/whitespace/>512/leaked `<fim_*>`), typing the
+  ghost head consumes it, any other edit/cursor move/
+  selection invalidates. Backend is a fixed stub string
+  (`" + 1"`, status line says stub, no model yet; slice 4
+  wires the elf). Reversible defaults flagged for Erin:
+  Tab accepts / Esc dismisses / Ctrl+Right accepts one
+  word **only while a ghost is visible** (otherwise the
+  keys do exactly what they always did), first-line-only
+  render, `C_MUTED` ghost overdrawing text after the
+  cursor. `--demo-ghost` screenshot state. Selftest
+  158→186 PASS. Flag off by default (stub then).
+- Idle redraw loop fixed (round AF 2026-12-22): root
+  cause was `draw()`'s `XCopyArea` queueing a NoExpose
+  event every frame (GC `graphics_exposures` defaults on)
+  and the redraw-on-any-event branch drawing again —
+  ~970 redraw/s at idle under Xvfb (4,858 NoExpose in
+  5 s, strace; pre-existing, both pre/post slice-2
+  binaries). Fix both layers: `XSetGraphicsExposures`
+  off at GC creation, plus an `event_marks_redraw`
+  whitelist + `need_draw` coalescing flag so unhandled
+  events never redraw. After: 3 s idle = 12 startup
+  replies, 0 NoExpose, 0 nanosleep, flag off and on.
+  On-box idle/typing feel still Erin's to judge.
+- Loop wakeup (native-wiring slice 2, round AC 2026-12-22):
+  `clock_gettime`+`usleep` externs and a monotonic-ms deadline
+  the event loop can wake for, ghost feature still absent —
+  deadline defaults disarmed, nothing arms it, disarmed loop
+  blocks in `XNextEvent` exactly as before. Selftest
+  146→158 PASS. Feature absent/off then.
+
 ## 0.3.1 — 2026-12-21
 
 - Bright & Cool restyle (Erin, 2026-12-21): Vibrant Blue
