@@ -38,7 +38,7 @@
 // Ctrl+Right accepts one word; otherwise those keys do
 // exactly what they always did. Up to 6 lines render in
 // C_MUTED (push-text-down off by default): reversible
-// defaults flagged for Erin, not settled design.
+// defaults flagged for design review, not settled design.
 // Mouse: click examples/buttons/editor, drag to select,
 // double-click selects a word, wheel scrolls panes.
 // Undo is a ring of deltas (typing/backspace/delete runs
@@ -141,7 +141,7 @@ extern fn XSendEvent(dpy:i64, win:i64, propagate:i32,
 extern fn XFree(ptr:i64) -> i32 !io
 
 // ---------------------------------------------------------- state
-// Bright & Cool palette (Erin, 2026-12-19/21): Vibrant Blue
+// Bright & Cool palette (2026-12-19/21): Vibrant Blue
 // #0339F8, Vibrant Indigo #3C40C6, Violet #8F00FF, Turquoise
 // #40E0D0, indigo depth #4B0082, muted turquoise #2EB8A8 over
 // cool greys #101014-#F4F4F8. Large chrome surfaces use darkened
@@ -400,6 +400,7 @@ fn copy_to(dst:[]u8, src:[]u8) -> i64 {
   for i in 0..n { dst[i] = src[i] }
   ret n
 }
+// Append a slice to a fixed buffer at `at`; returns the new length.
 fn append_to(dst:[]u8, at:i64, src:[]u8) -> i64 {
   n := at
   for i in 0..len(src) {
@@ -407,6 +408,7 @@ fn append_to(dst:[]u8, at:i64, src:[]u8) -> i64 {
   }
   ret n
 }
+// Append a decimal integer to a fixed buffer at `at`; returns the new length.
 fn append_int(dst:[]u8, at:i64, v:i64) -> i64 {
   if v == 0 { ret append_to(dst, at, "0") }
   neg := v < 0
@@ -428,6 +430,7 @@ fn append_int(dst:[]u8, at:i64, v:i64) -> i64 {
   }
   ret out
 }
+// Whether the first n bytes of a buffer equal a literal.
 fn buf_eq(buf:[]u8, n:i64, lit:[]u8) -> bool {
   if n != len(lit) { ret false }
   for i in 0..n {
@@ -435,6 +438,7 @@ fn buf_eq(buf:[]u8, n:i64, lit:[]u8) -> bool {
   }
   ret true
 }
+// Whether two byte slices are equal.
 fn slice_eq(a:[]u8, b:[]u8) -> bool {
   if len(a) != len(b) { ret false }
   for i in 0..len(a) {
@@ -442,6 +446,7 @@ fn slice_eq(a:[]u8, b:[]u8) -> bool {
   }
   ret true
 }
+// Whether a buffer contains a needle slice.
 fn contains(buf:[]u8, n:i64, needle:[]u8) -> bool {
   if len(needle) == 0 || len(needle) > n { ret false }
   for i in 0..n - len(needle) + 1 {
@@ -453,15 +458,18 @@ fn contains(buf:[]u8, n:i64, needle:[]u8) -> bool {
   }
   ret false
 }
+// UI: status bar - set the status message shown at the window bottom.
 fn set_status(msg:[]u8) {
   status_len = copy_to(status_buf, msg)
 }
+// Read a little-endian i32 from a byte buffer at an offset (X11 event fields).
 fn get_i32(buf:[]u8, off:i64) -> i64 {
   v := i64(buf[off]) + i64(buf[off + 1]) * 256 +
        i64(buf[off + 2]) * 65536 + i64(buf[off + 3]) * 16777216
   if v >= 2147483648 { v -= 4294967296 }
   ret v
 }
+// Read a little-endian i64 from a byte buffer at an offset (X11 event fields).
 fn get_i64(buf:[]u8, off:i64) -> i64 {
   v := 0
   k := 7
@@ -471,6 +479,7 @@ fn get_i64(buf:[]u8, off:i64) -> i64 {
   }
   ret v
 }
+// Write a little-endian i64 into a byte buffer at an offset.
 fn put_i64(buf:[]u8, off:i64, v:i64) {
   x := v
   for i in 0..8 {
@@ -478,6 +487,7 @@ fn put_i64(buf:[]u8, off:i64, v:i64) {
     x = x / 256
   }
 }
+// Write a little-endian i32 into a byte buffer at an offset.
 fn put_i32(buf:[]u8, off:i64, v:i64) {
   x := v
   for i in 0..4 {
@@ -587,6 +597,7 @@ fn example_src(i:i64) -> []u8 {
   if i == 8 { ret "// bench.tok - hot loop: register locals + strength reduction matter here\nfn main() !io {\n  xs := alloc(i64, 1024)\n  for i in 0..len(xs) { xs[i] = i * 8 }\n  total := 0\n  for round in 0..200000 {\n    for i in 0..len(xs) {\n      total += xs[i]\n    }\n  }\n  print(total)\n  print(\"\\n\")\n}\n" }
   ret ""
 }
+// UI: examples rail row click - load that example into the editor pane.
 fn load_example(i:i64) {
   cur_example = i
   src := example_src(i)
@@ -974,6 +985,7 @@ fn edit_replace(pos:i64, del:i64, ins:[]u8,
   refresh_dirty()
   ret ok
 }
+// UI: editor undo key - revert the last edit group.
 fn do_undo() {
   if undo_pos == 0 {
     set_status("nothing to undo")
@@ -993,6 +1005,7 @@ fn do_undo() {
   refresh_dirty()
   set_status_count("undo (", undo_pos, " more)")
 }
+// UI: editor redo key - reapply the last undone edit group.
 fn do_redo() {
   if undo_pos >= undo_count {
     set_status("nothing to redo")
@@ -1031,6 +1044,7 @@ fn insert_str(s:[]u8) {
     edit_replace(cursor, 0, s, 0)
   }
 }
+// UI: editor Backspace key - delete selection or the byte before the cursor.
 fn delete_back() {
   if has_sel() {
     edit_replace(sel_lo(), sel_hi() - sel_lo(), "", 0)
@@ -1040,6 +1054,7 @@ fn delete_back() {
     set_status("nothing to delete (start of file)")
   }
 }
+// UI: editor Delete key - delete selection or the byte after the cursor.
 fn delete_fwd() {
   if has_sel() {
     edit_replace(sel_lo(), sel_hi() - sel_lo(), "", 0)
@@ -1049,11 +1064,13 @@ fn delete_fwd() {
     set_status("nothing to delete (end of file)")
   }
 }
+// UI: editor Up/Down keys - move the cursor by lines, optionally extending selection.
 fn move_vertical(delta:i64, extend:bool) {
   line := line_of(cursor) + delta
   if line < 0 { line = 0 }
   move_cursor_to(pos_of_line_col(line, col_of(cursor)), extend)
 }
+// UI: editor select-all key - select the whole document.
 fn select_all() {
   sel_anchor = 0
   cursor = text_len
@@ -1094,6 +1111,7 @@ fn select_word_at(pos:i64) -> bool {
   set_status_count("selected word (", word_len, " chars)")
   ret true
 }
+// UI: editor word-jump keys - move the cursor by one word, optionally extending selection.
 fn word_jump(dir:i64, extend:bool) {
   p := cursor
   if dir < 0 {
@@ -1162,7 +1180,7 @@ fn indent_selection(outdent:bool) {
 // no_repeat 4). Default format/profile stays PSM + cache
 // 0; round AJ adds explicit opt-in config only
 // (profile=l2r-cache, format=, cache_lam=) -- flipping
-// the default is still Erin's call, not this code.
+// the default is still a design decision, not this code.
 // Round AI renders up to 6 ghost lines (flag off default
 // unchanged; see draw()).
 // Prefix/suffix go in per-gen temp files, never in the
@@ -1248,7 +1266,7 @@ fn ghost_render_truncated(visible:i64, row:i64) -> bool {
 // after the cursor on the cursor line stays put (ghost
 // line 0 overdraws it, as in round AI) -- pushing the
 // suffix too would need a second virtual segment and is
-// an Erin feel call, not assumed here.
+// a design judgement call, not assumed here.
 fn ghost_push_rows(visible:i64, row:i64) -> i64 {
   if !ghost_push || !ghost_visible() { ret 0 }
   n := ghost_render_lines(visible, row)
@@ -1699,6 +1717,7 @@ fn ghost_poll_due() !io {
   token := ghost_begin(now_ms())
   if token >= 0 { ghost_launch(token) }
 }
+// UI: editor ghost accept key - insert the full ghost completion at the cursor.
 fn ghost_accept() -> bool {
   if !ghost_visible() { ret false }
   n := ghost_len
@@ -1731,6 +1750,7 @@ fn ghost_word_len(buf:[]u8, n:i64) -> i64 {
   }
   ret i + 1
 }
+// UI: editor ghost word-accept key - insert the next word of the ghost completion.
 fn ghost_accept_partial_word() -> bool {
   if !ghost_visible() { ret false }
   take := ghost_word_len(ghost_buf, ghost_len)
@@ -1750,6 +1770,7 @@ fn ghost_accept_partial_word() -> bool {
   ghost_snapshot()
   ret true
 }
+// UI: editor ghost dismiss key - clear the shown ghost completion.
 fn ghost_dismiss() {
   if ghost_len > 0 { ghost_dismissed += 1 }
   ghost_invalidate()
@@ -1983,6 +2004,7 @@ fn ghost_parse_cache_milli(v:[]u8) -> i64 {
   if total > 1000 { ret 0 - 1 }
   ret total
 }
+// Parse ghost-completion config text into the ghost settings globals.
 fn parse_ghost_config(buf:[]u8, n:i64) -> bool !io {
   i := 0
   for i < n {
@@ -2044,6 +2066,7 @@ fn parse_ghost_config(buf:[]u8, n:i64) -> bool !io {
   }
   ret true
 }
+// Load ghost-completion config from disk/environment at startup.
 fn load_ghost_config() !io {
   ghost_config_defaults()
   home := getenv("HOME\0")
@@ -2163,6 +2186,7 @@ fn clip_target_ok(target:i64) -> bool {
   ret target == atom_targets || target == atom_utf8 ||
       target == 31
 }
+// UI: editor copy key - copy the selection to the clipboard.
 fn copy_selection() -> bool !io {
   if !has_sel() {
     set_status("copy: select text first (drag or Shift+arrows)")
@@ -2185,6 +2209,7 @@ fn copy_selection() -> bool !io {
   }
   ret true
 }
+// UI: editor cut key - copy the selection, then delete it.
 fn cut_selection() !io {
   if !has_sel() {
     set_status("cut: select text first (drag or Shift+arrows)")
@@ -2213,6 +2238,7 @@ fn paste_internal() {
     set_status_count("pasted ", got, " chars")
   }
 }
+// UI: editor paste key - request clipboard contents and insert them.
 fn paste_clipboard() !io {
   if dpy == 0 || atom_clipboard == 0 {
     paste_internal()
@@ -2249,6 +2275,7 @@ fn build_selection_reply(requestor:i64, selection:i64,
   put_i64(sel_ev, 56, property)
   put_i64(sel_ev, 64, time)
 }
+// UI: X11 SelectionRequest event - serve the clipboard selection to another app.
 fn handle_selection_request() !io {
   requestor := get_i64(ev, 40)
   selection := get_i64(ev, 48)
@@ -2274,6 +2301,7 @@ fn handle_selection_request() !io {
   XSendEvent(dpy, requestor, 0, 0, addr(sel_ev))
   XFlush(dpy)
 }
+// UI: X11 SelectionNotify event - receive pasted clipboard contents into the editor.
 fn handle_selection_notify() !io {
   property := get_i64(ev, 56)
   if property == 0 {
@@ -2321,6 +2349,7 @@ fn handle_selection_notify() !io {
                      " chars (clipboard truncated at 256 KiB)")
   }
 }
+// UI: X11 SelectionClear event - another app took clipboard ownership; drop ours.
 fn handle_selection_clear() {
   if get_i64(ev, 40) == atom_clipboard {
     clip_owned = false
@@ -2409,6 +2438,7 @@ fn goto_definition() {
   status_len = append_to(status_buf, status_len,
                          " (Alt+Left back)")
 }
+// UI: editor jump-back key - return to the position before go-to-definition.
 fn jump_back() {
   if jump_back_pos < 0 || jump_back_pos > text_len {
     set_status("nowhere to jump back to (F12 first)")
@@ -2451,7 +2481,7 @@ fn rail_row_y(i:i64) -> i64 {
 fn rail_highlight_y(i:i64) -> i64 {
   ret rail_row_y(i) - font_ascent - 5
 }
-// Erin design: shortcut hints pinned to the bottom of the
+// Design: shortcut hints pinned to the bottom of the
 // left rail; examples get the space above and scroll if they
 // overflow it. rail_scroll is a pixel offset, clamped.
 fn keys_first_y() -> i64 {
@@ -2479,12 +2509,14 @@ fn rail_max_scroll() -> i64 {
   if m < 0 { ret 0 }
   ret m
 }
+// UI: examples rail - clamp the rail scroll offset to the scrollable range.
 fn rail_clamp() {
   if rail_scroll < 0 { rail_scroll = 0 }
   if rail_scroll > rail_max_scroll() {
     rail_scroll = rail_max_scroll()
   }
 }
+// UI: examples rail wheel scroll - move the rail scroll offset, clamped.
 fn rail_wheel(delta:i64) {
   rail_scroll -= delta * line_h
   rail_clamp()
@@ -2499,7 +2531,9 @@ fn rail_row_visible(i:i64) -> bool {
 }
 fn editor_x() -> i64 { ret sidebar_w() }
 fn editor_y() -> i64 { ret top_h() }
+// UI: layout - editor pane width between rail and AI panel.
 fn editor_w() -> i64 { ret win_w - sidebar_w() - ai_panel_w() }
+// UI: layout - editor pane height above the bottom panes.
 fn editor_h() -> i64 {
   ret (win_h - top_h() - status_h()) * 58 / 100
 }
@@ -2517,6 +2551,7 @@ fn btn_x(i:i64) -> i64 {
   for j in 0..i { x += btn_w(j) + 8 }
   ret x
 }
+// UI: top-bar buttons - width of button i, fitting its label.
 fn btn_w(i:i64) -> i64 {
   w := 64
   if i == 2 { w = 96 }
@@ -2525,6 +2560,7 @@ fn btn_w(i:i64) -> i64 {
   if need > w { ret need }
   ret w
 }
+// UI: top-bar buttons - label for button i (Run/Asm/target/opt/Open/Save/AI).
 fn btn_label(i:i64) -> []u8 {
   if i == 0 { ret "Run" }
   if i == 1 { ret "Asm" }
@@ -2605,6 +2641,7 @@ pane_y := 0
 pane_w := 0
 pane_h := 0
 pane_scroll := 0
+// UI: bottom output/asm pane - draw its title bar and visible text lines.
 fn draw_plain_pane(title:[]u8, buf:[]u8, asm_mode:bool) !io {
   x := pane_x
   y := pane_y
@@ -2640,6 +2677,7 @@ fn draw_plain_pane(title:[]u8, buf:[]u8, asm_mode:bool) !io {
     i += 1
   }
 }
+// UI: full-window redraw - top bar buttons, examples rail, editor, panes, status bar.
 fn draw() !io {
   ensure_cursor_visible(editor_visible())
   fill(0, 0, win_w, win_h, C_BG)
@@ -2782,7 +2820,7 @@ fn draw() !io {
   // only, so the real text it overdraws does not show
   // through mid-word; real text past the ghost still
   // shows. "..." marks lines cut by the cap/rows.
-  // All reversible defaults flagged for Erin.
+  // All reversible defaults flagged for design review.
   // Display-only, allocates nothing, same as draw().
   if ghost_visible() {
     gline := line_of(cursor) - scroll_line
@@ -2903,6 +2941,7 @@ fn dlg_y() -> i64 { ret (win_h - dlg_h()) / 3 }
 fn dlg_btn_y() -> i64 { ret dlg_y() + dlg_h() - line_h - 24 }
 fn dlg_confirm_x() -> i64 { ret dlg_x() + dlg_w() - 224 }
 fn dlg_cancel_x() -> i64 { ret dlg_x() + dlg_w() - 112 }
+// UI: modal prompt dialog - draw title, input field, hints, Confirm/Cancel buttons.
 fn draw_prompt_dialog() !io {
   x := dlg_x()
   y := dlg_y()
@@ -2967,6 +3006,7 @@ fn draw_prompt_dialog() !io {
            by + (line_h + 12 + font_ascent - font_descent) / 2,
            "Cancel", C_WHITE)
 }
+// UI: double-buffer pixmap - (re)create it at the current window size.
 fn make_pixmap() !io {
   if pix != 0 { XFreePixmap(dpy, pix) }
   pix = XCreatePixmap(dpy, win, i32(win_w), i32(win_h), i32(depth))
@@ -2998,6 +3038,7 @@ fn probe_base() !io {
   base_len = copy_to(base_buf, "../tok-lang/")
   set_status("tokc.py not found near here - pass tok-lang dir as arg")
 }
+// Build the tokc shell command for the Run (execute) or Asm (assembly) button.
 fn build_cmd(run_it:bool) -> i64 {
   // Shell command into cmd_buf, NUL-terminated for system().
   n := append_to(cmd_buf, 0, "python3 ")
@@ -3027,6 +3068,7 @@ fn build_cmd(run_it:bool) -> i64 {
   if n < len(cmd_buf) { cmd_buf[n] = 0; n += 1 }
   ret n
 }
+// UI: top-bar Run button - compile and run the editor text, show output in the bottom pane.
 fn do_run() !io {
   writefile("/tmp/tok-ide-run.tok", sub(text, 0, text_len))
   n := build_cmd(true)
@@ -3041,6 +3083,7 @@ fn do_run() !io {
   ai_has_run = true
   set_status("ran (x86-64 native)")
 }
+// UI: top-bar Asm/target/opt buttons - regenerate assembly into the bottom asm pane.
 fn do_asm() !io {
   writefile("/tmp/tok-ide-run.tok", sub(text, 0, text_len))
   n := build_cmd(false)
@@ -3056,6 +3099,7 @@ fn do_asm() !io {
   asm_scroll = 0
   set_status("assembly generated")
 }
+// UI: status bar - set a status message ending in a file path.
 fn set_status_path(prefix:[]u8, path:[]u8) {
   status_len = append_to(status_buf, 0, prefix)
   status_len = append_to(status_buf, status_len, path)
@@ -3085,6 +3129,7 @@ fn expand_path() -> bool !io {
   exp_len = append_to(exp_buf, n, sub(prompt_buf, 1, prompt_len))
   ret true
 }
+// UI: Open prompt confirm - load the typed path into the editor pane.
 fn do_open() !io {
   if prompt_len == 0 {
     set_status("open: type a path first")
@@ -3113,6 +3158,7 @@ fn do_open() !io {
   path_known = true
   set_status_path("opened ", sub(path_buf, 0, path_len))
 }
+// UI: Save prompt confirm - write the editor text to the typed path.
 fn do_save() !io {
   if prompt_len == 0 {
     set_status("save: type a path first")
@@ -3133,6 +3179,7 @@ fn do_save() !io {
                     sub(exp_buf, 0, exp_len))
   }
 }
+// UI: Open/Save/Ask/Generate - open the modal prompt dialog in the given mode.
 fn start_prompt(mode:i64) {
   prompt_mode = mode
   // Prefill only a real file path. An example name like
@@ -3145,6 +3192,7 @@ fn start_prompt(mode:i64) {
   }
   prompt_cursor = prompt_len
 }
+// UI: prompt dialog Confirm button / Enter key - dispatch to open/save/AI action.
 fn confirm_prompt() !io {
   mode := prompt_mode
   prompt_mode = 0
@@ -3315,7 +3363,7 @@ fn editor_key_inner(keysym:i64, ctrl:bool, shift:bool,
   ret true
 }
 // Ghost bindings are conditional on a visible ghost
-// (reversible default flagged for Erin): Tab accepts
+// (reversible default flagged for design review): Tab accepts
 // whole, Esc dismisses first, Ctrl+Right accepts one word
 // -- only while a ghost shows. No ghost (flag off, the
 // default) and every key does exactly what it always did:
@@ -3377,6 +3425,7 @@ fn handle_key() -> bool !io {
   }
   ret true
 }
+// UI: editor pane mouse position - convert window x/y to a text offset.
 fn editor_pos_at(x:i64, y:i64) -> i64 {
   line := ghost_click_line((y - editor_y() - 8) / line_h,
                            editor_visible())
@@ -3385,12 +3434,14 @@ fn editor_pos_at(x:i64, y:i64) -> i64 {
   if col < 0 { col = 0 }
   ret pos_of_line_col(line, col)
 }
+// UI: editor pane drag - extend the selection to the mouse position.
 fn handle_motion_inner(x:i64, y:i64, state:i64) {
   if !dragging { ret }
   if state % 512 < 256 { ret }
   cursor = editor_pos_at(x, y)
   break_coalesce()
 }
+// UI: X11 ButtonPress - dispatch wheel scroll, top-bar buttons, rail, AI panel, editor clicks.
 fn handle_button_inner(x:i64, y:i64, button:i64, time:i64,
                        state:i64) !io {
   if button == 4 || button == 5 {
@@ -3499,6 +3550,7 @@ fn handle_motion(x:i64, y:i64, state:i64) !io {
   handle_motion_inner(x, y, state)
   ghost_after_change(0, false, 0, 0 - 1)
 }
+// UI: X11 ButtonPress event - handle the click, then refresh ghost-completion state.
 fn handle_button(x:i64, y:i64, button:i64, time:i64,
                  state:i64) !io {
   handle_button_inner(x, y, button, time, state)
@@ -3632,6 +3684,7 @@ fn ai_help_text() {
     "\n\nAsk - question; context is packed (small file whole, large file: definitions index + relevant bodies). the last exchange is kept as context.\nGenerate - describe code, preview it, Insert at cursor or Replace.\nExplain - explain the current file.\nFix error - send code + last Run output, preview the fix, Accept (Replace) or Dismiss. Nothing is overwritten silently.\nExplain asm - explain the assembly pane.\n\nCalls block the IDE (curl, 60s cap). Esc or Ctrl+I closes.")
   ai_scroll = 0
 }
+// UI: top-bar AI button - show or hide the AI panel.
 fn ai_toggle() {
   ai_open = !ai_open
   if ai_open && ai_text_len == 0 {
@@ -4167,6 +4220,7 @@ fn ai_insert_preview() {
   ai_preview_len = 0
   set_status("AI code inserted at cursor (Ctrl+Z undoes)")
 }
+// UI: AI preview Replace button - replace the editor text with the proposed code.
 fn ai_replace_preview() {
   if ai_preview_len == 0 { ret }
   // Recorded edit: Ctrl+Z brings the old buffer back.
@@ -4177,6 +4231,7 @@ fn ai_replace_preview() {
   ai_preview_len = 0
   set_status("buffer replaced with AI code (unsaved, Ctrl+Z undoes)")
 }
+// UI: AI preview Dismiss button - discard the proposed code.
 fn ai_dismiss_preview() {
   ai_preview_len = 0
   set_status("AI preview dismissed")
@@ -4379,6 +4434,7 @@ fn append_capped(dst:[]u8, at:i64, src:[]u8, cap:i64) -> i64 {
   if take > cap { take = cap }
   ret append_to(dst, at, sub(src, 0, take))
 }
+// Send the built AI request and store the reply for the AI panel.
 fn ai_send() -> bool !io {
   ai_last_ok = false
   if !ai_configured() {
@@ -4566,6 +4622,7 @@ fn ai_resp_y() -> i64 {
   if ai_preview_len > 0 { y = ai_btn_y(4) }
   ret y + 6
 }
+// UI: AI panel buttons - label for action button i.
 fn ai_btn_label(i:i64) -> []u8 {
   if i == 0 { ret "Ask" }
   if i == 1 { ret "Generate" }
@@ -4574,6 +4631,7 @@ fn ai_btn_label(i:i64) -> []u8 {
   if i == 4 { ret "Explain asm" }
   ret "Close"
 }
+// UI: AI panel button - draw one labelled action/preview button.
 fn draw_ai_btn(x:i64, y:i64, w:i64, label:[]u8,
                accent:bool) !io {
   fill(x, y, w, ai_btn_row_h(), C_HOVER)
@@ -4586,6 +4644,7 @@ fn draw_ai_btn(x:i64, y:i64, w:i64, label:[]u8,
   ly := y + (ai_btn_row_h() + font_ascent - font_descent) / 2
   draw_str(lx, ly, label, C_WHITE)
 }
+// UI: AI panel - draw provider line, action buttons, preview buttons and response text.
 fn draw_ai_panel() !io {
   px := ai_panel_x()
   pw := ai_panel_w()
@@ -4673,6 +4732,7 @@ fn draw_ai_panel() !io {
     if ai_text_len == 0 { break }
   }
 }
+// UI: AI panel click - dispatch Ask/Generate/Explain/Fix/Explain-asm/Close and preview buttons.
 fn ai_handle_click(x:i64, y:i64) !io {
   for i in 0..6 {
     bx := ai_btn_x(i % 2)
@@ -4706,6 +4766,7 @@ fn ai_handle_click(x:i64, y:i64) !io {
 
 // ---------------------------------------------------------- selftest
 fails := 0
+// Selftest helper: record and print one PASS/FAIL check.
 fn check(name:[]u8, ok:bool) !io {
   if ok {
     print("PASS ")
@@ -4716,6 +4777,7 @@ fn check(name:[]u8, ok:bool) !io {
   print(name)
   print("\n")
 }
+// Headless --selftest entry: exercise editor/ghost/AI logic without a window.
 fn selftest() -> i64 !io {
   base_len = copy_to(base_buf, "../tok-lang/")
   simple := "fn main() !io { print(1) }"
@@ -4733,7 +4795,7 @@ fn selftest() -> i64 !io {
     check("example-has-main",
           contains(example_src(i), len(example_src(i)), "fn main"))
   }
-  // Regression (Erin on-box 2026-12-15): structs vanished
+  // Regression (on-box 2026-12-15): structs vanished
   // from the rail. Every tok-lang example must be present.
   check("examples-count-9", slice_eq(example_name(8), "bench"))
   check("example-structs-present",
@@ -4773,7 +4835,7 @@ fn selftest() -> i64 !io {
   win_h = 900
   rail_scroll = 0
   check("rail-no-overflow-tall", rail_max_scroll() == 0)
-  // Shortcuts pinned to rail bottom (Erin design): last
+  // Shortcuts pinned to rail bottom (design): last
   // line just above status bar, examples area ends above
   // the shortcut block, and pinning tracks window height.
   check("shortcuts-pinned-bottom",
@@ -4846,7 +4908,7 @@ fn selftest() -> i64 !io {
   target_riscv = false
   check("fib-tokens-positive",
         count_tokens(text, text_len) > 30)
-  // Regression (arena-exhausted on Joel's box): the redraw
+  // Regression (arena-exhausted on the reference machine): the redraw
   // path used to alloc per frame into the bump arena. The
   // helpers it uses must not move the arena mark, and
   // mark/reset must reclaim readfile-sized allocations
@@ -5915,6 +5977,7 @@ fn selftest() -> i64 !io {
 }
 
 // ---------------------------------------------------------- main
+// Entry point: --version/--selftest/headless modes, else open the IDE window and run the event loop.
 fn main() -> i64 !io {
   demo := false
   demo_ai := false

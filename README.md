@@ -46,7 +46,7 @@ the captured output / generated `.s` in the bottom panes.
 
 ## What it does
 
-Bright & Cool (Erin's palette): Vibrant Blue `#0339F8`, Vibrant
+Bright & Cool (the maintainer's palette): Vibrant Blue `#0339F8`, Vibrant
 Indigo `#3C40C6`, Violet `#8F00FF`, Turquoise `#40E0D0`, indigo
 depth `#4B0082`, muted turquoise `#2EB8A8` over cool greys
 `#101014`–`#F4F4F8`, smooth horizontal gradients (interpolated
@@ -237,7 +237,7 @@ and `TOK_IDE_AI_FORMAT` / `TOK_IDE_AI_CACHE_LAM` do the
 same from the environment; a bad profile/format/lam
 keeps the ghost off and names itself, never a guessed
 profile. Flipping the default to L2R (or SPM) is still
-Erin's call — this only makes the measured candidate
+the maintainer's call — this only makes the measured candidate
 one config line away, with the status bar always
 showing which profile is live
 (e.g. `ghost on: weights_medium_cycle6.int8.bin
@@ -256,7 +256,7 @@ rows below the cursor, `...` when lines are cut, an
 editor-bg fill behind the ghost text only so overdrawn
 real text does not show through mid-word. Those
 bindings and the render are reversible defaults
-awaiting Erin's call, not settled design.
+awaiting the maintainer's call, not settled design.
 
 Push-text-down (round AK, prototype, **off by default**):
 `push=1` in ghost.conf or `TOK_IDE_AI_PUSH=1` makes ghost
@@ -269,7 +269,7 @@ selection, scroll and accept are unchanged; suffix text
 after the cursor on the cursor line still sits under
 ghost line 1. Status bar appends `push` when it is on.
 `--demo-ghost-push` is the labelled stub screenshot
-(`ghost-push.png`); overdraw vs push is Erin's feel call.
+(`ghost-push.png`); overdraw vs push is the maintainer's feel call.
 `./tok-ide --demo-ghost --screenshot ghost.ppm` shows a
 real ghost headlessly, `--demo-ghost-multi` a labelled
 deterministic multi-line stub, and
@@ -312,7 +312,7 @@ one real suggestion without a display (add
 - Highlighting is lexical (one scanner shared with the token
   counter), not a parse — same honesty level as most editors.
 
-## On-box checklist (Joel's box, Wayland)
+## On-box checklist (the reference machine, Wayland)
 
 The sandbox proof is Xvfb (see the stage report); a real
 Wayland/XWayland session still needs eyes on it:

@@ -7,7 +7,7 @@ tok-lang `CHANGELOG.md`.
 
 ## 0.4.2 — 2026-12-23
 
-- Licence changed to GPL-3.0-or-later (Erin: keeping stuff open over maximum adoption). See LICENSE.
+- Licence changed to GPL-3.0-or-later (keeping stuff open over maximum adoption). See LICENSE.
 
 ## 0.4.0 — 2026-12-22
 
@@ -28,7 +28,7 @@ probes or runs until explicitly enabled.
   `push` only when on. `--demo-ghost-push` labelled stub
   (`ghost-push.png`). Selftest 207→216 PASS. Flag off
   by default. Overdraw-vs-push + suffix behaviour
-  are Erin's feel call. Quiet-latency round skipped
+  are the maintainer's feel call. Quiet-latency round skipped
   again (load1 > 1).
 
 - Multi-line ghost render + format/profile config
@@ -52,7 +52,7 @@ probes or runs until explicitly enabled.
   only, status bar names pack + profile. Real-elf proof
   both profiles; flag-off still probes/runs nothing.
   Selftest 196→207 PASS. Flag off by default.
-  Default flip + render feel still Erin's call.
+  Default flip + render feel still the maintainer's call.
 - Ghost elf subprocess (slice 4, round AG 2026-12-22):
   real Q2 backend behind the slice-3 state machine, flag
   still **off by default** and flag-off probes/runs
@@ -70,7 +70,7 @@ probes or runs until explicitly enabled.
   `--ghost-test <prefix> [suffix]` headless proof;
   `--demo-ghost` shows the real ghost when discoverable
   (labelled stub otherwise). Selftest 186→196 PASS.
-  Flag off by default. On-box latency/feel Erin's.
+  Flag off by default. On-box latency/feel the maintainer's.
 
 - Ghost state machine, stub backend (slice 3, round AE
   2026-12-22): mirrors `ide_host.py` GhostSession in
@@ -83,7 +83,7 @@ probes or runs until explicitly enabled.
   ghost head consumes it, any other edit/cursor move/
   selection invalidates. Backend is a fixed stub string
   (`" + 1"`, status line says stub, no model yet; slice 4
-  wires the elf). Reversible defaults flagged for Erin:
+  wires the elf). Reversible defaults flagged for the maintainer:
   Tab accepts / Esc dismisses / Ctrl+Right accepts one
   word **only while a ghost is visible** (otherwise the
   keys do exactly what they always did), first-line-only
@@ -101,7 +101,7 @@ probes or runs until explicitly enabled.
   whitelist + `need_draw` coalescing flag so unhandled
   events never redraw. After: 3 s idle = 12 startup
   replies, 0 NoExpose, 0 nanosleep, flag off and on.
-  On-box idle/typing feel still Erin's to judge.
+  On-box idle/typing feel still the maintainer's to judge.
 - Loop wakeup (native-wiring slice 2, round AC 2026-12-22):
   `clock_gettime`+`usleep` externs and a monotonic-ms deadline
   the event loop can wake for, ghost feature still absent —
@@ -111,7 +111,7 @@ probes or runs until explicitly enabled.
 
 ## 0.3.1 — 2026-12-21
 
-- Bright & Cool restyle (Erin, 2026-12-21): Vibrant Blue
+- Bright & Cool restyle (2026-12-21): Vibrant Blue
   `#0339F8`, Vibrant Indigo `#3C40C6`, Violet `#8F00FF`,
   Turquoise `#40E0D0`, indigo depth `#4B0082`, muted turquoise
   `#2EB8A8` over cool greys `#101014`–`#F4F4F8`, replacing the
@@ -133,11 +133,11 @@ probes or runs until explicitly enabled.
 Family minor bump to 0.3.0.
 
 - Shortcut hints pinned to the bottom of the left rail
-  (Erin design), divider above them; examples get the space
+  (design), divider above them; examples get the space
   above and scroll (wheel + scrollbar) if they overflow.
   Selftest 144 PASS; Xvfb proof at 900px and 360px heights.
 - Examples rail restored to all nine tok-lang examples:
-  `structs` back (Erin on-box regression), `errors` and
+  `structs` back (on-box regression), `errors` and
   `floats` added, embedded and Run-proven. Regression
   selftest checks assert each is present. Selftest 135 PASS.
 
